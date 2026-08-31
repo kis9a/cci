@@ -19,17 +19,21 @@ go install github.com/kis9a/cci/cmd/cci@latest
 ## Basic Flow
 
 ```bash
-cci <issue_number> <alias>       # Create a session
+cci new <issue_number> <alias>   # Create a session
 claude --resume <session_id>     # Resume in Claude Code
 cci duplicate <base> [new]       # Fork a session
+cci set <alias|UUID> --summary "what this session is about"
 ```
+
+`title` and `summary` are both optional free-form metadata: `summary` is meant
+for a description of what a session is doing, written or updated at any time.
 
 ## Commands
 
 ### create
 
 ```bash
-cci <issue_number> <alias>
+cci new <issue_number> <alias> [--summary <text>]
 ```
 
 Creates an issue directory and session metadata.
@@ -50,6 +54,7 @@ Clones the base session's JSONL, remapping all `uuid` / `parentUuid` values to n
 | `--replace` | Overwrite on conflict |
 | `--keep-both` | Auto-suffix on conflict |
 | `--cancel` | Abort on conflict |
+| `--summary <text>` | Summary for the new session (defaults to the base session's) |
 | `--sanitize-parent` | Clear unresolved parentUuid |
 | `--rebuild-index` | Rebuild index before locating |
 | `--session-log-root <path>` | Temporarily override JSONL search root |
@@ -78,7 +83,62 @@ Displays session metadata details.
 cci mv <old_alias> <new_alias> --issue <number>
 ```
 
-Renames a session alias.
+Renames a session alias. The title follows the new alias unless it was set
+explicitly with `cci set --title` (recorded as `title_pinned`), in which case it
+is preserved along with the summary. Renaming onto an existing alias is refused
+rather than overwriting it; renaming to the same name is a no-op.
+
+### set
+
+```bash
+cci set <alias|UUID> [--title <text>] [--summary <text>] [--append] [--issue <number>]
+```
+
+Updates a session's `title` and/or `summary` in place, stamping `updated_at`.
+Only the flags you pass are changed, and the JSONL log is never touched, so a
+session's description can be written and refined at any point during its life.
+
+| Option | Description |
+|--------|-------------|
+| `--title <text>` | Set the human-readable title (independent of the alias) |
+| `--summary <text>` | Set the summary. `-` reads it from stdin; `""` clears it |
+| `--append` | Append to the existing summary instead of replacing it |
+| `--issue <number>` | Issue number (not needed when the target is a UUID) |
+
+```bash
+cci set review-a --issue 1234 --summary "Repro of the flaky checkout test"
+cci set a1b2c3d4 --summary "Confirmed: time.Now leaks into the fixture" --append
+cci set a1b2c3d4 --summary -  <<'EOF'
+Multi-line summaries can be piped in on stdin,
+which keeps long text out of argv.
+EOF
+```
+
+`--summary` is also accepted by `new`, `import`, and `duplicate`, so a session
+can be described the moment it is created:
+
+```bash
+cci new 1234 review-a --summary "Repro of the flaky checkout test"
+cci import a1b2c3d4 --issue 1234 --summary "Imported from an ad-hoc session"
+cci duplicate review-a review-b --issue 1234 --summary "Fork: try the fake clock"
+```
+
+`duplicate` inherits the base session's summary when `--summary` is omitted.
+
+Note that `--summary -` reads stdin to EOF. `new` hands stdin to `claude`, so it
+reopens `/dev/tty` afterwards and fails with a hint when there is no terminal.
+`duplicate` only needs stdin back if it reaches the interactive conflict prompt,
+so it works without a terminal unless the alias already exists (pass
+`--replace` / `--keep-both` / `--cancel` to decide non-interactively).
+
+Flags may be written before or after the positional arguments, so
+`cci show <alias> --issue 5` now works; previously flags placed after a
+positional argument were silently ignored. An alias that looks like a UUID
+prefix (8+ hex characters) is resolved as an alias when `--issue` is given and a
+session of that name exists. An explicit `--issue` also scopes UUID lookup to
+that issue, so a target that is not found there is reported instead of silently
+resolving to a session in another issue or project; omit `--issue` to search
+every project.
 
 ### index rebuild
 
@@ -125,8 +185,11 @@ When `"custom"`, `projectPathCustomConfig` maps cwd prefixes to project names.
 ```json
 {
   "title": "review-a",
+  "title_pinned": true,
+  "summary": "Repro of the flaky checkout test; suspect the clock stub.",
   "session_id": "uuid-...",
   "created_at": "2026-03-05T10:00:00Z",
+  "updated_at": "2026-03-06T09:12:00Z",
   "cwd": "/path/to/project",
   "git": {
     "branch": "feature-x",

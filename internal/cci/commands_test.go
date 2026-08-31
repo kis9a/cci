@@ -3,7 +3,9 @@ package cci
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1491,3 +1493,1208 @@ func TestListAllCrossProject_Empty(t *testing.T) {
 	}
 }
 
+// --- summary (set / new / show / list) tests ---
+
+func TestRunSet_SummaryByAlias(t *testing.T) {
+	app, stdout, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "review-a", SessionMeta{
+		Title: "review-a", SessionID: "sid-1", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	code := app.Run(context.Background(), []string{"set", "review-a", "--issue", "42", "--summary", "reproducing the 500 on /orders"})
+	if code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+
+	meta, err := store.ReadSessionMeta("", "42", "review-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "reproducing the 500 on /orders" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+	if meta.UpdatedAt == "" {
+		t.Error("UpdatedAt should be set")
+	}
+	if !strings.Contains(stdout.String(), "updated: review-a") {
+		t.Errorf("output should confirm the update: %s", stdout.String())
+	}
+}
+
+func TestRunSet_ByUUID(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	sid := "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "review-a", SessionMeta{
+		Title: "review-a", SessionID: sid, CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	// Short UUID prefix, no --issue needed.
+	code := app.runSet(context.Background(), []string{"a1b2c3d4", "--summary", "by uuid", "--title", "Renamed"})
+	if code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, err := store.ReadSessionMeta("", "42", "review-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "by uuid" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+	if meta.Title != "Renamed" {
+		t.Errorf("Title=%q, want Renamed", meta.Title)
+	}
+}
+
+func TestRunSet_Append(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title: "s", Summary: "step 1 done", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runSet(context.Background(), []string{"s", "--issue", "42", "--summary", "step 2 done", "--append"}); code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, _ := store.ReadSessionMeta("", "42", "s")
+	if meta.Summary != "step 1 done\nstep 2 done" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+}
+
+func TestRunSet_ClearSummary(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title: "s", Summary: "stale", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runSet(context.Background(), []string{"s", "--issue", "42", "--summary", ""}); code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, _ := store.ReadSessionMeta("", "42", "s")
+	if meta.Summary != "" {
+		t.Errorf("Summary=%q, want cleared", meta.Summary)
+	}
+}
+
+func TestRunSet_TitleOnlyKeepsSummary(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title: "s", Summary: "keep me", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runSet(context.Background(), []string{"s", "--issue", "42", "--title", "New"}); code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, _ := store.ReadSessionMeta("", "42", "s")
+	if meta.Summary != "keep me" {
+		t.Errorf("Summary=%q, want untouched", meta.Summary)
+	}
+	if meta.Title != "New" {
+		t.Errorf("Title=%q", meta.Title)
+	}
+}
+
+func TestRunSet_NoFlagsIsAnError(t *testing.T) {
+	app, _, stderr := testApp(t)
+	if code := app.runSet(context.Background(), []string{"s", "--issue", "42"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "nothing to update") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+}
+
+func TestRunSet_RequiresIssueForAlias(t *testing.T) {
+	app, _, stderr := testApp(t)
+	if code := app.runSet(context.Background(), []string{"s", "--summary", "x"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "--issue is required") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+}
+
+func TestRunSet_NoTarget(t *testing.T) {
+	app, _, stderr := testApp(t)
+	if code := app.runSet(context.Background(), []string{"--summary", "x"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "usage: cci set") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+}
+
+func TestRunCreate_WithSummary(t *testing.T) {
+	app, _, _ := testApp(t)
+
+	origExec := ExecCommandContext
+	defer func() { ExecCommandContext = origExec }()
+	ExecCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "true")
+	}
+
+	code := app.Run(context.Background(), []string{"new", "555", "with-summary", "--summary", "port the parser to the new AST"})
+	if code != 0 {
+		t.Fatalf("new returned %d", code)
+	}
+
+	meta, err := app.store().ReadSessionMeta("", "555", "with-summary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "port the parser to the new AST" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+}
+
+func TestRunShow_PrintsSummary(t *testing.T) {
+	app, stdout, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title:     "s",
+		Summary:   "first line\nsecond line",
+		SessionID: "sid",
+		CreatedAt: "2026-03-05T10:00:00Z",
+		UpdatedAt: "2026-03-06T10:00:00Z",
+	})
+
+	if code := app.runShow(context.Background(), []string{"s", "--issue", "42"}); code != 0 {
+		t.Fatalf("show returned %d", code)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "Summary:    first line") || !strings.Contains(out, "second line") {
+		t.Errorf("show should print the whole summary:\n%s", out)
+	}
+	if !strings.Contains(out, "UpdatedAt:  2026-03-06T10:00:00Z") {
+		t.Errorf("show should print UpdatedAt:\n%s", out)
+	}
+}
+
+func TestRunList_ShowsSummaryFirstLine(t *testing.T) {
+	app, stdout, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "with", SessionMeta{
+		Title: "with", Summary: "why this fork exists\nmore detail", SessionID: "aaaaaaaa-1111", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	store.WriteSessionMeta("", "42", "without", SessionMeta{
+		Title: "without", SessionID: "bbbbbbbb-2222", CreatedAt: "2026-03-04T10:00:00Z",
+	})
+
+	if code := app.runList(context.Background(), nil); code != 0 {
+		t.Fatalf("list returned %d", code)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "why this fork exists") {
+		t.Errorf("list should show the summary's first line:\n%s", out)
+	}
+	if strings.Contains(out, "more detail") {
+		t.Errorf("list should show only the first line:\n%s", out)
+	}
+	// The session without a summary must not gain a blank line.
+	if strings.Contains(out, "without\n \n") {
+		t.Errorf("unexpected blank summary line:\n%s", out)
+	}
+}
+
+func TestPermuteArgs(t *testing.T) {
+	newFS := func() *flag.FlagSet {
+		fs := flag.NewFlagSet("t", flag.ContinueOnError)
+		fs.String("issue", "", "")
+		fs.String("summary", "", "")
+		fs.Bool("append", false, "")
+		return fs
+	}
+
+	tests := []struct {
+		name    string
+		in      []string
+		want    []string
+		wantErr bool
+	}{
+		{name: "flags after positional",
+			in:   []string{"alias", "--issue", "42", "--summary", "s"},
+			want: []string{"--issue", "42", "--summary", "s", "alias"}},
+		{name: "already ordered",
+			in:   []string{"--issue", "42", "alias"},
+			want: []string{"--issue", "42", "alias"}},
+		{name: "bool flag takes no value",
+			in:   []string{"alias", "--append", "other"},
+			want: []string{"--append", "alias", "other"}},
+		{name: "attached value",
+			in:   []string{"alias", "--summary=x"},
+			want: []string{"--summary=x", "alias"}},
+		{name: "dash is a value, not a flag",
+			in:   []string{"alias", "--summary", "-"},
+			want: []string{"--summary", "-", "alias"}},
+		{name: "double dash is preserved",
+			in:   []string{"--append", "--", "--not-a-flag"},
+			want: []string{"--append", "--", "--not-a-flag"}},
+		{name: "positional order preserved",
+			in:   []string{"a", "--issue", "42", "b", "c"},
+			want: []string{"--issue", "42", "a", "b", "c"}},
+		{name: "unknown flag is left for the parser to reject",
+			in:   []string{"alias", "--nope"},
+			want: []string{"--nope", "alias"}},
+		{name: "value flag with no value fails",
+			in:      []string{"alias", "--summary"},
+			wantErr: true},
+		{name: "value flag with no value fails even with positionals present",
+			in:      []string{"base", "fork", "--issue", "42", "--summary"},
+			wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := permuteArgs(newFS(), tt.in)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("permuteArgs(%v) = %v, want an error", tt.in, got)
+				}
+				if !strings.Contains(err.Error(), "flag needs an argument") {
+					t.Errorf("err=%q", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(got, "\x00") != strings.Join(tt.want, "\x00") {
+				t.Errorf("permuteArgs(%v) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// A value-less flag must never be reordered ahead of the positional arguments:
+// doing so binds the first positional to the flag and silently targets the
+// wrong session.
+func TestParseFlags_MissingValueDoesNotEatPositional(t *testing.T) {
+	app, _, stderr := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "base", SessionMeta{
+		Title: "base", SessionID: "sid-base", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	code := app.runDuplicate(context.Background(), []string{"base", "fork", "--issue", "42", "--summary"})
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "flag needs an argument: --summary") {
+		t.Errorf("stderr should report the missing value, got: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "load base session meta") {
+		t.Error("must not fall through to duplicating with a mis-bound base alias")
+	}
+}
+
+func TestRunSet_DoubleDashTarget(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "-weird", SessionMeta{
+		Title: "-weird", SessionID: "sid-weird", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	code := app.runSet(context.Background(), []string{"--issue", "42", "--summary", "x", "--", "-weird"})
+	if code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, err := store.ReadSessionMeta("", "42", "-weird")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "x" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+}
+
+// --- stdin handling for --summary - ---
+
+// stdinFile returns an *os.File holding content, for use as App.Stdin.
+func stdinFile(t *testing.T, content string) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestResolveSummary_Stdin(t *testing.T) {
+	app, _, _ := testApp(t)
+	app.Stdin = stdinFile(t, "line one\nline two\n")
+
+	got, err := app.resolveSummary("-", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "line one\nline two" {
+		t.Errorf("got %q, want the stdin text with the trailing newline trimmed", got)
+	}
+}
+
+func TestResolveSummary_Literal(t *testing.T) {
+	app, _, _ := testApp(t)
+	got, err := app.resolveSummary("plain text", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "plain text" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestResolveSummary_KeepStdinRestoresTerminal(t *testing.T) {
+	app, _, _ := testApp(t)
+	app.Stdin = stdinFile(t, "summary text\n")
+	tty := stdinFile(t, "r\n") // stands in for /dev/tty
+	app.openTTYFunc = func() (*os.File, error) { return tty, nil }
+
+	got, err := app.resolveSummary("-", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "summary text" {
+		t.Errorf("got %q", got)
+	}
+	if app.stdin() != tty {
+		t.Error("stdin should have been restored to the terminal")
+	}
+	// The restored stdin must still be readable for a prompt.
+	if choice := app.promptConflictPolicy("alias"); choice != "r" {
+		t.Errorf("prompt read %q from the restored stdin, want \"r\"", choice)
+	}
+}
+
+func TestResolveSummary_KeepStdinWithoutTerminalFails(t *testing.T) {
+	app, _, _ := testApp(t)
+	app.Stdin = stdinFile(t, "summary text\n")
+	app.openTTYFunc = func() (*os.File, error) { return nil, fmt.Errorf("no such device") }
+
+	_, err := app.resolveSummary("-", true)
+	if err == nil {
+		t.Fatal("expected an error when stdin cannot be restored")
+	}
+	if !strings.Contains(err.Error(), "cci set") {
+		t.Errorf("error should point at the alternative, got: %v", err)
+	}
+}
+
+// cci new hands stdin to the claude child process, so "--summary -" must not
+// leave it at EOF.
+func TestRunCreate_SummaryFromStdinKeepsClaudeInteractive(t *testing.T) {
+	app, _, _ := testApp(t)
+	app.Stdin = stdinFile(t, "what this session is for\n")
+	tty := stdinFile(t, "")
+	app.openTTYFunc = func() (*os.File, error) { return tty, nil }
+
+	origExec := ExecCommandContext
+	defer func() { ExecCommandContext = origExec }()
+	var child *exec.Cmd
+	ExecCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		child = exec.CommandContext(ctx, "true")
+		return child
+	}
+
+	code := app.Run(context.Background(), []string{"new", "666", "s", "--summary", "-"})
+	if code != 0 {
+		t.Fatalf("new returned %d", code)
+	}
+	meta, err := app.store().ReadSessionMeta("", "666", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "what this session is for" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+	if app.stdin() != tty {
+		t.Error("stdin should have been restored before launching claude")
+	}
+	if child == nil || child.Stdin != tty {
+		t.Errorf("claude should be launched with the restored stdin, got %v", child.Stdin)
+	}
+}
+
+func TestRunCreate_SummaryFromStdinWithoutTerminalFails(t *testing.T) {
+	app, _, stderr := testApp(t)
+	app.Stdin = stdinFile(t, "summary\n")
+	app.openTTYFunc = func() (*os.File, error) { return nil, fmt.Errorf("no tty") }
+
+	origExec := ExecCommandContext
+	defer func() { ExecCommandContext = origExec }()
+	launched := false
+	ExecCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		launched = true
+		return exec.CommandContext(ctx, "true")
+	}
+
+	if code := app.Run(context.Background(), []string{"new", "667", "s", "--summary", "-"}); code != 1 {
+		t.Fatal("expected exit 1 when stdin cannot be restored")
+	}
+	if launched {
+		t.Error("claude must not be launched with an exhausted stdin")
+	}
+	if !strings.Contains(stderr.String(), "--summary - consumes stdin") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+}
+
+// duplicate only needs stdin if it actually reaches the conflict prompt, so
+// "--summary -" works without a terminal.
+func TestRunDuplicate_SummaryFromStdinWithExplicitPolicy(t *testing.T) {
+	app, _, _ := testApp(t)
+	app.Stdin = stdinFile(t, "fork rationale\n")
+	app.openTTYFunc = func() (*os.File, error) { return nil, fmt.Errorf("no tty") }
+
+	sessionDir := t.TempDir()
+	app.Config.SessionLogRoots = []string{sessionDir}
+	app.Config.SessionIDKey = "sessionId"
+	app.Config.MaxLineSizeBytes = 1024 * 1024
+	app.Config.ScanHeadLines = 10
+
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "base", SessionMeta{
+		Title: "base", SessionID: "sid-base", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	if err := os.WriteFile(filepath.Join(sessionDir, "sid-base.jsonl"),
+		[]byte(`{"sessionId":"sid-base","uuid":"u1"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code := app.runDuplicate(context.Background(), []string{"base", "fork", "--issue", "42", "--summary", "-", "--replace"})
+	if code != 0 {
+		t.Fatalf("duplicate returned %d", code)
+	}
+	meta, err := store.ReadSessionMeta("", "42", "fork")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "fork rationale" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+}
+
+// --- global flag handling ---
+
+// A global flag after the subcommand name must be parsed as a flag, never
+// stripped from argv: stripping it would silently bind the following argument
+// to the preceding value-taking flag.
+func TestRun_VerboseAfterSubcommandDoesNotEatValues(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title: "s", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	code := app.Run(context.Background(), []string{"set", "s", "--issue", "42", "--verbose", "--summary", "S"})
+	if code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, err := store.ReadSessionMeta("", "42", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "S" {
+		t.Errorf("Summary=%q, want %q", meta.Summary, "S")
+	}
+	if !app.Verbose {
+		t.Error("--verbose after the subcommand should still enable verbose mode")
+	}
+}
+
+func TestRun_GlobalVerboseBeforeSubcommand(t *testing.T) {
+	app, stdout, _ := testApp(t)
+	if code := app.Run(context.Background(), []string{"--verbose", "config"}); code != 0 {
+		t.Fatalf("config returned %d", code)
+	}
+	if !app.Verbose {
+		t.Error("leading --verbose should enable verbose mode")
+	}
+	if !strings.Contains(stdout.String(), "CCI_BASE:") {
+		t.Errorf("config output missing: %q", stdout.String())
+	}
+}
+
+// "-v" is a value like any other once it follows a value-taking flag, which is
+// how the flag package behaves; what matters is that nothing shifts.
+func TestRun_VerboseAsFlagValue(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title: "s", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.Run(context.Background(), []string{"set", "s", "--issue", "42", "--title", "-v", "--summary", "S"}); code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, _ := store.ReadSessionMeta("", "42", "s")
+	if meta.Title != "-v" {
+		t.Errorf("Title=%q, want the literal flag value %q", meta.Title, "-v")
+	}
+	if meta.Summary != "S" {
+		t.Errorf("Summary=%q, want %q (must not be swallowed)", meta.Summary, "S")
+	}
+}
+
+func TestRun_VerboseOnFlaglessSubcommand(t *testing.T) {
+	app, _, _ := testApp(t)
+	if code := app.Run(context.Background(), []string{"index", "rebuild", "--verbose"}); code != 0 {
+		t.Fatalf("index rebuild returned %d", code)
+	}
+	if !app.Verbose {
+		t.Error("--verbose should be honoured by flagless subcommands too")
+	}
+}
+
+func TestRunSet_AppendWithoutSummaryIsAnError(t *testing.T) {
+	app, _, stderr := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title: "s", Summary: "keep", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runSet(context.Background(), []string{"s", "--issue", "42", "--title", "T", "--append"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "--append has nothing to append") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+	// The title must not have been applied either.
+	meta, _ := store.ReadSessionMeta("", "42", "s")
+	if meta.Title != "s" {
+		t.Errorf("Title=%q, want the rejected update not to have been written", meta.Title)
+	}
+}
+
+// setupDuplicate builds an issue with one base session and its JSONL log.
+func setupDuplicate(t *testing.T, app *App) *MetadataStore {
+	t.Helper()
+	sessionDir := t.TempDir()
+	app.Config.SessionLogRoots = []string{sessionDir}
+	app.Config.SessionIDKey = "sessionId"
+	app.Config.MaxLineSizeBytes = 1024 * 1024
+	app.Config.ScanHeadLines = 10
+
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "base", SessionMeta{
+		Title: "base", SessionID: "sid-base", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	if err := os.WriteFile(filepath.Join(sessionDir, "sid-base.jsonl"),
+		[]byte(`{"sessionId":"sid-base","uuid":"u1"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// The conflict prompt is what needs stdin back, so a duplicate that never hits
+// a conflict must not require a terminal.
+func TestRunDuplicate_SummaryFromStdinNeedsNoTTYWithoutConflict(t *testing.T) {
+	app, _, _ := testApp(t)
+	app.Stdin = stdinFile(t, "fork rationale\n")
+	app.openTTYFunc = func() (*os.File, error) { return nil, fmt.Errorf("no tty") }
+	store := setupDuplicate(t, app)
+
+	code := app.runDuplicate(context.Background(), []string{"base", "gamma", "--issue", "42", "--summary", "-"})
+	if code != 0 {
+		t.Fatalf("duplicate returned %d", code)
+	}
+	meta, err := store.ReadSessionMeta("", "42", "gamma")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "fork rationale" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+}
+
+// When a conflict does arise and stdin cannot be restored, the run fails
+// loudly instead of reporting a cancel the user never chose.
+func TestRunDuplicate_ConflictWithoutTTYFails(t *testing.T) {
+	app, stdout, stderr := testApp(t)
+	app.Stdin = stdinFile(t, "fork rationale\n")
+	app.openTTYFunc = func() (*os.File, error) { return nil, fmt.Errorf("no tty") }
+	store := setupDuplicate(t, app)
+	store.WriteSessionMeta("", "42", "gamma", SessionMeta{
+		Title: "gamma", SessionID: "sid-gamma", CreatedAt: "2026-03-05T11:00:00Z",
+	})
+
+	code := app.runDuplicate(context.Background(), []string{"base", "gamma", "--issue", "42", "--summary", "-"})
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "--replace, --keep-both or --cancel") {
+		t.Errorf("stderr should say how to choose non-interactively: %q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "cancelled") {
+		t.Error("a forced give-up must not be reported as a normal cancel")
+	}
+}
+
+// The prompt restores the terminal itself when one exists.
+func TestRunDuplicate_ConflictRestoresTTYForPrompt(t *testing.T) {
+	app, stdout, _ := testApp(t)
+	app.Stdin = stdinFile(t, "fork rationale\n")
+	tty := stdinFile(t, "r\n") // choose [r]eplace at the prompt
+	app.openTTYFunc = func() (*os.File, error) { return tty, nil }
+	store := setupDuplicate(t, app)
+	store.WriteSessionMeta("", "42", "gamma", SessionMeta{
+		Title: "gamma", SessionID: "sid-gamma", CreatedAt: "2026-03-05T11:00:00Z",
+	})
+
+	code := app.runDuplicate(context.Background(), []string{"base", "gamma", "--issue", "42", "--summary", "-"})
+	if code != 0 {
+		t.Fatalf("duplicate returned %d, stdout=%s", code, stdout.String())
+	}
+	meta, err := store.ReadSessionMeta("", "42", "gamma")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "fork rationale" || meta.SessionID == "sid-gamma" {
+		t.Errorf("gamma should have been replaced by the fork, got %+v", meta)
+	}
+}
+
+func TestRunSet_AppendEmptyStdinIsAnError(t *testing.T) {
+	app, stdout, stderr := testApp(t)
+	app.Stdin = stdinFile(t, "")
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "s", SessionMeta{
+		Title: "s", Summary: "keep", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runSet(context.Background(), []string{"s", "--issue", "42", "--summary", "-", "--append"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "the summary text is empty") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "updated:") {
+		t.Error("a no-op append must not report an update")
+	}
+	meta, _ := store.ReadSessionMeta("", "42", "s")
+	if meta.UpdatedAt != "" {
+		t.Error("a rejected update must not stamp updated_at")
+	}
+}
+
+// An alias that looks like a UUID prefix is still reachable via --issue.
+func TestResolveTarget_HexAliasPrefersExistingSession(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "deadbeef", SessionMeta{
+		Title: "deadbeef", SessionID: "11111111-2222-3333-4444-555555555555", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runSet(context.Background(), []string{"deadbeef", "--issue", "42", "--summary", "x"}); code != 0 {
+		t.Fatalf("set returned %d", code)
+	}
+	meta, err := store.ReadSessionMeta("", "42", "deadbeef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "x" {
+		t.Errorf("Summary=%q", meta.Summary)
+	}
+}
+
+// A UUID prefix with no session file of that name still resolves by UUID.
+func TestResolveTarget_UUIDPrefixStillWinsWhenNoSuchAlias(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "review-a", SessionMeta{
+		Title: "review-a", SessionID: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	proj, issue, alias, err := app.resolveTarget("a1b2c3d4", "42", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proj != "" || issue != "42" || alias != "review-a" {
+		t.Errorf("got (%q,%q,%q), want the UUID lookup result", proj, issue, alias)
+	}
+}
+
+// --- destructive-operation guards ---
+
+func TestRunMv_RefusesToOverwriteExistingSession(t *testing.T) {
+	app, stdout, stderr := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "100", "Issue")
+	store.WriteSessionMeta("", "100", "a", SessionMeta{
+		Title: "a", SessionID: "sid-a", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	store.WriteSessionMeta("", "100", "z", SessionMeta{
+		Title: "z", Summary: "z matters", SessionID: "sid-z", CreatedAt: "2026-03-05T11:00:00Z",
+	})
+
+	if code := app.runMv(context.Background(), []string{"a", "z", "--issue", "100"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "session already exists") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "renamed") {
+		t.Error("must not report a rename it refused")
+	}
+
+	// Both sessions must be intact.
+	z, err := store.ReadSessionMeta("", "100", "z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if z.SessionID != "sid-z" || z.Summary != "z matters" {
+		t.Errorf("target session was clobbered: %+v", z)
+	}
+	if !store.SessionExists("", "100", "a") {
+		t.Error("source session must survive a refused rename")
+	}
+}
+
+// An explicit --issue must scope the lookup: a UUID-looking target that is not
+// in that issue must not resolve to a session elsewhere.
+func TestResolveTarget_IssueScopesUUIDLookup(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "100", "Issue 100")
+	store.WriteSessionMeta("", "100", "a", SessionMeta{
+		Title: "a", SessionID: "aaaaaaaa-1111-2222-3333-444444444444", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	store.EnsureIssueDir("", "200", "Issue 200")
+	store.WriteSessionMeta("", "200", "victim", SessionMeta{
+		Title: "victim", SessionID: "deadbeef-1111-2222-3333-444444444444", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if _, _, _, err := app.resolveTarget("deadbeef", "100", ""); err == nil {
+		t.Fatal("a UUID from another issue must not resolve under --issue 100")
+	}
+
+	// Without --issue the global lookup still finds it.
+	_, issue, alias, err := app.resolveTarget("deadbeef", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issue != "200" || alias != "victim" {
+		t.Errorf("got issue %q alias %q, want 200/victim", issue, alias)
+	}
+
+	// And a UUID that is in the named issue still resolves.
+	_, issue, alias, err = app.resolveTarget("aaaaaaaa", "100", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issue != "100" || alias != "a" {
+		t.Errorf("got issue %q alias %q, want 100/a", issue, alias)
+	}
+}
+
+func TestRunRm_IssueScopedUUIDDoesNotDeleteElsewhere(t *testing.T) {
+	app, _, stderr := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "100", "Issue 100")
+	store.EnsureIssueDir("", "200", "Issue 200")
+	store.WriteSessionMeta("", "200", "victim", SessionMeta{
+		Title: "victim", SessionID: "deadbeef-1111-2222-3333-444444444444", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runRm(context.Background(), []string{"deadbeef", "--issue", "100"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !store.SessionExists("", "200", "victim") {
+		t.Fatal("rm --issue 100 deleted a session in issue 200")
+	}
+	if !strings.Contains(stderr.String(), "session not found: deadbeef in issue 100") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+}
+
+// "--summary -" cannot be replayed, so a bad target must be rejected before
+// stdin is read.
+func TestRunSet_UnknownTargetDoesNotConsumeStdin(t *testing.T) {
+	app, _, stderr := testApp(t)
+	stdin := stdinFile(t, "a carefully written summary\n")
+	app.Stdin = stdin
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+
+	if code := app.runSet(context.Background(), []string{"typo", "--issue", "42", "--summary", "-"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "session not found") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+	// stdin must still hold the text.
+	rest, err := io.ReadAll(stdin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rest) != "a carefully written summary\n" {
+		t.Errorf("stdin was consumed before the target check, left: %q", string(rest))
+	}
+}
+
+func TestRunConfig_AcceptsGlobalFlags(t *testing.T) {
+	app, stdout, _ := testApp(t)
+	if code := app.Run(context.Background(), []string{"config", "--verbose"}); code != 0 {
+		t.Fatalf("config returned %d", code)
+	}
+	if !app.Verbose {
+		t.Error("cci config --verbose should enable verbose mode")
+	}
+	if !strings.Contains(stdout.String(), "CCI_BASE:") {
+		t.Errorf("config output missing: %q", stdout.String())
+	}
+}
+
+// Renaming a session onto its own name must be a no-op, never a delete.
+func TestRunMv_SameNameIsANoOp(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "foo", SessionMeta{
+		Title: "foo", Summary: "matters", SessionID: "sid-foo", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runMv(context.Background(), []string{"foo", "foo", "--issue", "42"}); code != 0 {
+		t.Fatalf("mv returned %d", code)
+	}
+	meta, err := store.ReadSessionMeta("", "42", "foo")
+	if err != nil {
+		t.Fatalf("the session must still exist: %v", err)
+	}
+	if meta.SessionID != "sid-foo" || meta.Summary != "matters" {
+		t.Errorf("metadata was altered: %+v", meta)
+	}
+}
+
+// A mistyped source must be reported as a missing source, not as a conflict
+// with the destination.
+func TestRunMv_MissingSourceIsNotReportedAsAConflict(t *testing.T) {
+	app, _, stderr := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "good", SessionMeta{
+		Title: "good", SessionID: "sid-good", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runMv(context.Background(), []string{"typo", "good", "--issue", "42"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	out := stderr.String()
+	if strings.Contains(out, "already exists") || strings.Contains(out, "cci rm good") {
+		t.Errorf("must not blame the destination or suggest deleting it: %q", out)
+	}
+	if !strings.Contains(out, "typo") {
+		t.Errorf("error should name the missing source: %q", out)
+	}
+	if !store.SessionExists("", "42", "good") {
+		t.Error("destination must be untouched")
+	}
+}
+
+// duplicate resolves its base the same way every other command does.
+func TestRunDuplicate_HexAliasResolvesLikeOtherCommands(t *testing.T) {
+	app, stdout, stderr := testApp(t)
+	sessionDir := t.TempDir()
+	app.Config.SessionLogRoots = []string{sessionDir}
+	app.Config.SessionIDKey = "sessionId"
+	app.Config.MaxLineSizeBytes = 1024 * 1024
+	app.Config.ScanHeadLines = 10
+
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "deadbeef", SessionMeta{
+		Title: "deadbeef", SessionID: "sid-base", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	if err := os.WriteFile(filepath.Join(sessionDir, "sid-base.jsonl"),
+		[]byte(`{"sessionId":"sid-base","uuid":"u1"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code := app.runDuplicate(context.Background(), []string{"deadbeef", "fork", "--issue", "42"})
+	if code != 0 {
+		t.Fatalf("duplicate returned %d, stderr=%s", code, stderr.String())
+	}
+	if !store.SessionExists("", "42", "fork") {
+		t.Error("fork was not created")
+	}
+	if !strings.Contains(stdout.String(), "duplicated: deadbeef -> fork") {
+		t.Errorf("stdout=%q", stdout.String())
+	}
+}
+
+// A UUID that cci already manages under a different issue must never be
+// re-imported: that would leave two metadata records for one session_id.
+// The JSONL is present here, so auto-import would otherwise succeed.
+func TestRunDuplicate_UUIDManagedElsewhereIsNotReimported(t *testing.T) {
+	app, stdout, stderr := testApp(t)
+	sessionDir := t.TempDir()
+	app.Config.SessionLogRoots = []string{sessionDir}
+	app.Config.SessionIDKey = "sessionId"
+	app.Config.MaxLineSizeBytes = 1024 * 1024
+	app.Config.ScanHeadLines = 10
+
+	const sid = "deadbeef-1111-2222-3333-444444444444"
+	store := app.store()
+	store.EnsureIssueDir("", "100", "Issue 100")
+	store.EnsureIssueDir("", "200", "Issue 200")
+	store.WriteSessionMeta("", "200", "elsewhere", SessionMeta{
+		Title: "elsewhere", Summary: "the real record", SessionID: sid, CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	if err := os.WriteFile(filepath.Join(sessionDir, sid+".jsonl"),
+		[]byte(`{"sessionId":"`+sid+`","uuid":"u1"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code := app.runDuplicate(context.Background(), []string{"deadbeef", "fork", "--issue", "100"})
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d (stdout=%s)", code, stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "already managed as elsewhere (issue 200)") {
+		t.Errorf("stderr should point at the existing record: %q", stderr.String())
+	}
+
+	// No shadow record and no fork anywhere.
+	sessions, err := store.ListSessions("", "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 0 {
+		t.Errorf("issue 100 should still be empty, got %+v", sessions)
+	}
+	if store.SessionExists("", "200", "fork") {
+		t.Error("nothing should have been forked")
+	}
+}
+
+// Duplicating it under its own issue still works.
+func TestRunDuplicate_UUIDInItsOwnIssue(t *testing.T) {
+	app, _, stderr := testApp(t)
+	sessionDir := t.TempDir()
+	app.Config.SessionLogRoots = []string{sessionDir}
+	app.Config.SessionIDKey = "sessionId"
+	app.Config.MaxLineSizeBytes = 1024 * 1024
+	app.Config.ScanHeadLines = 10
+
+	const sid = "deadbeef-1111-2222-3333-444444444444"
+	store := app.store()
+	store.EnsureIssueDir("", "200", "Issue 200")
+	store.WriteSessionMeta("", "200", "elsewhere", SessionMeta{
+		Title: "elsewhere", Summary: "the real record", SessionID: sid, CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	if err := os.WriteFile(filepath.Join(sessionDir, sid+".jsonl"),
+		[]byte(`{"sessionId":"`+sid+`","uuid":"u1"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := app.runDuplicate(context.Background(), []string{"deadbeef", "fork", "--issue", "200"}); code != 0 {
+		t.Fatalf("duplicate returned %d, stderr=%s", code, stderr.String())
+	}
+	meta, err := store.ReadSessionMeta("", "200", "fork")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Summary != "the real record" {
+		t.Errorf("the fork should inherit the base summary, got %q", meta.Summary)
+	}
+}
+
+// A title set explicitly stays put across a rename, even when it happens to
+// equal the old alias.
+func TestRunMv_PinnedTitleDoesNotFollowAlias(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "foo", SessionMeta{
+		Title: "foo", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	// Deliberately pin the title to the same text as the alias.
+	if code := app.runSet(context.Background(), []string{"foo", "--issue", "42", "--title", "foo"}); code != 0 {
+		t.Fatal("set --title failed")
+	}
+	if code := app.runMv(context.Background(), []string{"foo", "bar", "--issue", "42"}); code != 0 {
+		t.Fatal("mv failed")
+	}
+	meta, err := store.ReadSessionMeta("", "42", "bar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Title != "foo" {
+		t.Errorf("Title=%q, want the pinned title %q", meta.Title, "foo")
+	}
+}
+
+// An unpinned title still follows the alias.
+func TestRunMv_UnpinnedTitleFollowsAlias(t *testing.T) {
+	app, _, _ := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("", "42", "Issue")
+	store.WriteSessionMeta("", "42", "foo", SessionMeta{
+		Title: "foo", SessionID: "sid", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runMv(context.Background(), []string{"foo", "bar", "--issue", "42"}); code != 0 {
+		t.Fatal("mv failed")
+	}
+	meta, _ := store.ReadSessionMeta("", "42", "bar")
+	if meta.Title != "bar" {
+		t.Errorf("Title=%q, want %q", meta.Title, "bar")
+	}
+}
+
+// Every command reports a missing target the same way.
+func TestResolveTarget_MissingAliasIsReportedUniformly(t *testing.T) {
+	app, _, _ := testApp(t)
+	app.store().EnsureIssueDir("", "42", "Issue")
+
+	if _, _, _, err := app.resolveTarget("typo", "42", ""); err == nil {
+		t.Fatal("expected an error")
+	} else if !strings.Contains(err.Error(), "session not found: typo (issue 42)") {
+		t.Errorf("err=%q", err)
+	}
+}
+
+func TestRunMv_MissingSourceMessage(t *testing.T) {
+	app, _, stderr := testApp(t)
+	app.store().EnsureIssueDir("", "42", "Issue")
+
+	if code := app.runMv(context.Background(), []string{"typo", "bar", "--issue", "42"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "session not found: typo (issue 42)") {
+		t.Errorf("stderr should not expose an internal read error: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "read session meta") {
+		t.Errorf("internal error leaked: %q", stderr.String())
+	}
+}
+
+func TestRunRm_MissingAliasMessage(t *testing.T) {
+	app, _, stderr := testApp(t)
+	app.store().EnsureIssueDir("", "42", "Issue")
+
+	if code := app.runRm(context.Background(), []string{"typo", "--issue", "42"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "session not found: typo (issue 42)") {
+		t.Errorf("stderr=%q", stderr.String())
+	}
+}
+
+// A subcommand that defines its own -v must keep it instead of panicking.
+func TestParseFlags_DoesNotClobberASubcommandFlag(t *testing.T) {
+	app, _, _ := testApp(t)
+	fs := flag.NewFlagSet("custom", flag.ContinueOnError)
+	fs.SetOutput(app.Stderr)
+	own := fs.String("v", "", "a subcommand's own -v")
+
+	if err := app.parseFlags(fs, []string{"-v", "value"}); err != nil {
+		t.Fatal(err)
+	}
+	if *own != "value" {
+		t.Errorf("own -v = %q, want %q", *own, "value")
+	}
+	if app.Verbose {
+		t.Error("the subcommand's own -v must not enable verbose mode")
+	}
+}
+
+// A closed stdin means nobody answered the prompt: that is a failure, not a
+// cancel the user chose.
+func TestRunDuplicate_ConflictWithClosedStdinFails(t *testing.T) {
+	app, stdout, stderr := testApp(t)
+	app.Stdin = stdinFile(t, "") // already at EOF, like < /dev/null
+	store := setupDuplicate(t, app)
+	store.WriteSessionMeta("", "42", "gamma", SessionMeta{
+		Title: "gamma", SessionID: "sid-gamma", CreatedAt: "2026-03-05T11:00:00Z",
+	})
+
+	code := app.runDuplicate(context.Background(), []string{"base", "gamma", "--issue", "42"})
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if strings.Contains(stdout.String(), "cancelled") {
+		t.Error("an unanswered prompt must not be reported as a cancel")
+	}
+	if !strings.Contains(stderr.String(), "--replace, --keep-both or --cancel") {
+		t.Errorf("stderr should say how to choose non-interactively: %q", stderr.String())
+	}
+	// The existing session must be untouched.
+	meta, err := store.ReadSessionMeta("", "42", "gamma")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.SessionID != "sid-gamma" {
+		t.Errorf("gamma was replaced: %+v", meta)
+	}
+}
+
+// An I/O failure while resolving must not be read as "cci does not manage this
+// session" and trigger an auto-import.
+func TestRunDuplicate_LookupErrorDoesNotAutoImport(t *testing.T) {
+	app, _, stderr := testApp(t)
+	app.Config.SessionLogRoots = []string{t.TempDir()}
+
+	// A plain file where the issue directory belongs makes the issue-scoped
+	// lookup fail with ENOTDIR rather than "not found".
+	if err := os.WriteFile(filepath.Join(app.BaseDir, "42"), []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code := app.runDuplicate(context.Background(), []string{"deadbeef-1111-2222-3333-444444444444", "fork", "--issue", "42"})
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if strings.Contains(stderr.String(), "auto-importing") {
+		t.Errorf("a lookup failure must not be treated as unmanaged: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "not managed by cci") {
+		t.Errorf("an I/O failure must not be reported as unmanaged: %q", stderr.String())
+	}
+}
+
+// The hint echoes the --issue value as typed, project qualifier included.
+func TestRunMv_ConflictHintKeepsProjectQualifier(t *testing.T) {
+	app, _, stderr := testApp(t)
+	store := app.store()
+	store.EnsureIssueDir("proj", "42", "Issue")
+	store.WriteSessionMeta("proj", "42", "alpha", SessionMeta{
+		Title: "alpha", SessionID: "sid-a", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+	store.WriteSessionMeta("proj", "42", "beta", SessionMeta{
+		Title: "beta", SessionID: "sid-b", CreatedAt: "2026-03-05T10:00:00Z",
+	})
+
+	if code := app.runMv(context.Background(), []string{"alpha", "beta", "--issue", "proj/42"}); code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "cci rm beta --issue proj/42") {
+		t.Errorf("hint dropped the project qualifier: %q", stderr.String())
+	}
+}

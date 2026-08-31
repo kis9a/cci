@@ -12,12 +12,44 @@ import (
 
 // App is the main application struct, serving as the entry point for all commands.
 type App struct {
-	Stdout  io.Writer
-	Stderr  io.Writer
+	Stdout io.Writer
+	Stderr io.Writer
+	// Stdin is the interactive input for prompts and for the claude child
+	// process. It is a *os.File because a child process needs a real terminal,
+	// not a pipe. nil means os.Stdin.
+	Stdin   *os.File
 	Now     func() time.Time
 	BaseDir string
 	Config  Config
 	Verbose bool
+
+	// openTTYFunc opens the controlling terminal; nil uses /dev/tty. Overridden
+	// in tests, where the test process may or may not have a terminal.
+	openTTYFunc func() (*os.File, error)
+	// stdinConsumed records that "--summary -" read stdin to EOF, so it has to
+	// be restored from the terminal before any later interactive use.
+	stdinConsumed bool
+	// promptUnavailable records that a conflict prompt had to give up because
+	// stdin could not be restored; the cancel it returns is a failure, not a
+	// choice the user made.
+	promptUnavailable bool
+}
+
+// stdin returns the interactive input to use.
+func (a *App) stdin() *os.File {
+	if a.Stdin != nil {
+		return a.Stdin
+	}
+	return os.Stdin
+}
+
+// openTTY opens the controlling terminal, so stdin can be restored after it has
+// been consumed (see resolveSummary).
+func (a *App) openTTY() (*os.File, error) {
+	if a.openTTYFunc != nil {
+		return a.openTTYFunc()
+	}
+	return os.OpenFile("/dev/tty", os.O_RDWR, 0)
 }
 
 // NewApp creates a new App with defaults.
@@ -34,61 +66,80 @@ func NewApp() (*App, error) {
 	return &App{
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
+		Stdin:   os.Stdin,
 		Now:     time.Now,
 		BaseDir: baseDir,
 		Config:  cfg,
 	}, nil
 }
 
+// isGlobalFlag reports whether arg is one of the global (pre-subcommand) flags.
+func isGlobalFlag(arg string) bool {
+	return arg == "--verbose" || arg == "-v"
+}
+
+// enableVerbose turns on debug logging.
+func (a *App) enableVerbose() {
+	a.Verbose = true
+	slog.SetDefault(slog.New(slog.NewTextHandler(a.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
+}
+
+// stripGlobalFlags removes the global flags from a subcommand's arguments.
+// Only safe for subcommands that define no value-taking flags of their own;
+// everything else picks the global flags up through App.parseFlags.
+func (a *App) stripGlobalFlags(args []string) []string {
+	var out []string
+	for _, arg := range args {
+		if isGlobalFlag(arg) {
+			a.enableVerbose()
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
 // Run dispatches to the appropriate subcommand.
 // Handles global --verbose flag before dispatching.
 func (a *App) Run(ctx context.Context, args []string) int {
-	// Extract global --verbose flag
-	var filtered []string
-	for _, arg := range args {
-		if arg == "--verbose" || arg == "-v" {
-			a.Verbose = true
-		} else {
-			filtered = append(filtered, arg)
-		}
-	}
-	args = filtered
-
-	if a.Verbose {
-		slog.SetDefault(slog.New(slog.NewTextHandler(a.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	// Consume the global flags that precede the subcommand name. Flags that
+	// come after it belong to the subcommand and are parsed there: removing
+	// them here would silently steal the value of the preceding flag, as in
+	// "cci set s --title -v --summary S".
+	for len(args) > 0 && isGlobalFlag(args[0]) {
+		a.enableVerbose()
+		args = args[1:]
 	}
 
 	if len(args) < 1 {
 		fmt.Fprintln(a.Stderr, "usage: cci <command> [args...]")
-		fmt.Fprintln(a.Stderr, "commands: new, duplicate, import, mv, rm, show, resume, log, config, list, index")
+		fmt.Fprintln(a.Stderr, "commands: new, duplicate, import, mv, set, rm, show, resume, log, config, list, index")
 		return 1
 	}
 
 	switch args[0] {
 	case "new", "create":
-		if len(args) < 3 {
-			fmt.Fprintln(a.Stderr, "usage: cci new <IssueNumber> <alias>")
-			return 1
-		}
-		return a.runCreate(ctx, args[1], args[2])
+		return a.runCreate(ctx, args[1:])
 	case "duplicate", "dup", "cp":
 		return a.runDuplicate(ctx, args[1:])
 	case "mv":
 		return a.runMv(ctx, args[1:])
 	case "rm":
 		return a.runRm(ctx, args[1:])
+	case "set":
+		return a.runSet(ctx, args[1:])
 	case "show":
 		return a.runShow(ctx, args[1:])
 	case "resume":
-		return a.runResume(ctx, args[1:])
+		return a.runResume(ctx, a.stripGlobalFlags(args[1:]))
 	case "log":
-		return a.runLog(ctx, args[1:])
+		return a.runLog(ctx, a.stripGlobalFlags(args[1:]))
 	case "config":
-		return a.runConfig(ctx, args[1:])
+		return a.runConfig(ctx, a.stripGlobalFlags(args[1:]))
 	case "list", "ls":
 		return a.runList(ctx, args[1:])
 	case "index":
-		return a.runIndex(ctx, args[1:])
+		return a.runIndex(ctx, a.stripGlobalFlags(args[1:]))
 	case "import":
 		return a.runImport(ctx, args[1:])
 	case "help", "--help", "-h":
@@ -115,6 +166,7 @@ Commands:
   import <session_id> --issue <number>   Import an existing claude session into cci
   cp <base_alias|UUID> [<new>]           Duplicate a session (alias: dup)
   mv <old_alias|UUID> <new_alias>        Rename a session
+  set <alias|UUID> [--title|--summary]   Update a session's title and/or summary
   rm <alias|UUID>                        Remove a session
   resume <UUID>                          Resume a claude session
   show <alias|UUID>                      Show session metadata
@@ -129,6 +181,9 @@ Global Options:
 Command Options:
   --issue <number>        Specify issue number (not needed with UUID)
   --project <name>        Specify project name
+  --title <text>          Set the session title (set)
+  --summary <text>        Set the session summary ("-" reads stdin; new/import/cp/set)
+  --append                Append to the existing summary instead of replacing (set)
   --sanitize-parent       Clear unresolved parentUuid references
   --rebuild-index         Rebuild index before locating session
   --all                   List across all projects

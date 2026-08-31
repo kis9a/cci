@@ -2,6 +2,7 @@ package cci
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,13 +33,20 @@ type ParentInfo struct {
 }
 
 // SessionMeta represents a session metadata JSON file.
+// Summary is a free-form description of what the session is about; it is
+// optional and can be written or updated at any time (see UpdateSessionMeta).
 type SessionMeta struct {
-	Title     string      `json:"title"`
-	SessionID string      `json:"session_id"`
-	CreatedAt string      `json:"created_at"`
-	Cwd       string      `json:"cwd,omitempty"`
-	Git       *GitInfo    `json:"git,omitempty"`
-	Parent    *ParentInfo `json:"parent,omitempty"`
+	Title string `json:"title"`
+	// TitlePinned records that Title was set explicitly (cci set --title), so a
+	// later rename leaves it alone.
+	TitlePinned bool        `json:"title_pinned,omitempty"`
+	Summary     string      `json:"summary,omitempty"`
+	SessionID   string      `json:"session_id"`
+	CreatedAt   string      `json:"created_at"`
+	UpdatedAt   string      `json:"updated_at,omitempty"`
+	Cwd         string      `json:"cwd,omitempty"`
+	Git         *GitInfo    `json:"git,omitempty"`
+	Parent      *ParentInfo `json:"parent,omitempty"`
 }
 
 // MetadataStore handles reading/writing issue and session metadata.
@@ -106,21 +114,84 @@ func (s *MetadataStore) DeleteSession(project, issueNumber, alias string) error 
 	return nil
 }
 
+// ErrSessionExists is returned when an operation would overwrite a session.
+var ErrSessionExists = errors.New("session already exists")
+
 // RenameSession renames a session meta file and updates its title.
 // The new file is written atomically (temp + os.Rename). The old file is then removed.
 // If the process crashes between these two steps, both old and new files may exist.
+// It refuses to overwrite an existing session: that would replace the target's
+// session_id and leave its JSONL log orphaned with no way back.
 func (s *MetadataStore) RenameSession(project, issueNumber, oldAlias, newAlias string) error {
 	oldPath := s.SessionMetaPath(project, issueNumber, oldAlias)
 	newPath := s.SessionMetaPath(project, issueNumber, newAlias)
+	// Read the source first, so a mistyped source is reported as such rather
+	// than as a conflict with the destination.
 	meta, err := readSessionMeta(oldPath)
 	if err != nil {
 		return err
 	}
-	meta.Title = newAlias
+	if oldPath == newPath {
+		return nil // nothing to do; renaming in place would delete the file
+	}
+	if s.SessionExists(project, issueNumber, newAlias) {
+		return fmt.Errorf("%w: %s", ErrSessionExists, newAlias)
+	}
+	// Only follow the alias when the title was never set explicitly.
+	if !meta.TitlePinned && (meta.Title == "" || meta.Title == oldAlias) {
+		meta.Title = newAlias
+	}
+	meta.UpdatedAt = s.Now().Format(time.RFC3339)
 	if err := writeJSONAtomic(newPath, meta); err != nil {
 		return err
 	}
 	return os.Remove(oldPath)
+}
+
+// SessionUpdate describes an in-place edit of a session's title and/or summary.
+// A nil field is left untouched, so callers can update one without clearing the
+// other. An empty (non-nil) Summary clears the summary.
+type SessionUpdate struct {
+	Title         *string
+	PinTitle      bool // mark the title as explicitly set, so a rename keeps it
+	Summary       *string
+	AppendSummary bool // append to the existing summary instead of replacing it
+}
+
+// IsEmpty reports whether the update would change nothing.
+func (u SessionUpdate) IsEmpty() bool {
+	return u.Title == nil && u.Summary == nil
+}
+
+// UpdateSessionMeta applies upd to an existing session meta file and stamps
+// updated_at. It returns the resulting metadata.
+func (s *MetadataStore) UpdateSessionMeta(project, issueNumber, alias string, upd SessionUpdate) (SessionMeta, error) {
+	path := s.SessionMetaPath(project, issueNumber, alias)
+	meta, err := readSessionMeta(path)
+	if err != nil {
+		return SessionMeta{}, err
+	}
+	if upd.Title != nil {
+		meta.Title = *upd.Title
+		if upd.PinTitle {
+			meta.TitlePinned = true
+		}
+	}
+	if upd.Summary != nil {
+		switch {
+		case upd.AppendSummary && meta.Summary != "" && *upd.Summary != "":
+			meta.Summary = meta.Summary + "\n" + *upd.Summary
+		case upd.AppendSummary && *upd.Summary == "":
+			// nothing to append
+		default:
+			meta.Summary = *upd.Summary
+		}
+	}
+	meta.UpdatedAt = s.Now().Format(time.RFC3339)
+	if err := writeJSONAtomic(path, meta); err != nil {
+		return SessionMeta{}, err
+	}
+	return meta, nil
 }
 
 // IssueEntry represents an issue for listing.
@@ -134,10 +205,10 @@ type IssueEntry struct {
 // IssueWithSessions represents an issue with its child sessions for unified listing.
 // Sorted by the most recent session's CreatedAt descending.
 type IssueWithSessions struct {
-	IssueNumber    string
-	Title          string
-	LatestSession  string // most recent session CreatedAt (for sorting)
-	Sessions       []SessionEntry
+	IssueNumber   string
+	Title         string
+	LatestSession string // most recent session CreatedAt (for sorting)
+	Sessions      []SessionEntry
 }
 
 // ListIssues lists all issues under a project, sorted by created_at descending.
@@ -186,6 +257,7 @@ type SessionEntry struct {
 	Alias     string
 	SessionID string
 	CreatedAt string
+	Summary   string
 }
 
 // ListSessions lists all sessions under an issue, sorted by created_at descending.
@@ -213,6 +285,7 @@ func (s *MetadataStore) ListSessions(project, issueNumber string) ([]SessionEntr
 			Alias:     alias,
 			SessionID: meta.SessionID,
 			CreatedAt: meta.CreatedAt,
+			Summary:   meta.Summary,
 		})
 	}
 	sort.Slice(sessions, func(i, j int) bool {
@@ -395,6 +468,31 @@ func matchSessionID(actual, query string) bool {
 	// Strip dashes from actual for prefix comparison
 	stripped := strings.ReplaceAll(actual, "-", "")
 	return strings.HasPrefix(stripped, query)
+}
+
+// FindSessionInIssue searches a single issue directory for a session_id,
+// so that an explicitly named issue is never silently escaped.
+func (s *MetadataStore) FindSessionInIssue(project, issueNumber, sessionID string) (*SessionLocation, error) {
+	sessions, err := s.ListSessions(project, issueNumber)
+	if err != nil {
+		return nil, err
+	}
+	for _, sess := range sessions {
+		if !matchSessionID(sess.SessionID, sessionID) {
+			continue
+		}
+		meta, err := s.ReadSessionMeta(project, issueNumber, sess.Alias)
+		if err != nil {
+			return nil, err
+		}
+		return &SessionLocation{
+			Project:     project,
+			IssueNumber: issueNumber,
+			Alias:       sess.Alias,
+			Meta:        meta,
+		}, nil
+	}
+	return nil, nil
 }
 
 // FindSessionByUUIDAnyProject searches all projects for a session by UUID.

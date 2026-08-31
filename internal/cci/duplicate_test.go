@@ -293,3 +293,78 @@ func TestDuplicate_EnsuresIssueDir(t *testing.T) {
 		t.Errorf(".metadata.json not found after duplicate: %v", err)
 	}
 }
+
+func TestDuplicate_Summary(t *testing.T) {
+	setup := func(t *testing.T) (*MetadataStore, *SessionLogLocator, Config, string, string) {
+		t.Helper()
+		baseDir := t.TempDir()
+		sessionDir := t.TempDir()
+		store := &MetadataStore{BaseDir: baseDir, Now: fixedNow}
+		project, issue := "proj", "99"
+		os.MkdirAll(filepath.Join(baseDir, project, issue), 0o755)
+		baseSID := "base-session-id-123"
+		store.WriteSessionMeta(project, issue, "base", SessionMeta{
+			Title:     "base",
+			Summary:   "base summary",
+			SessionID: baseSID,
+			CreatedAt: "2026-03-05T10:00:00Z",
+		})
+		writeTestJSONL(t, sessionDir, baseSID+".jsonl", []map[string]any{
+			{"sessionId": baseSID, "uuid": "u1", "type": "human"},
+		})
+		locator := &SessionLogLocator{
+			Roots:         []string{sessionDir},
+			ScanHeadLines: 10,
+			MaxLineSize:   1024 * 1024,
+			SessionIDKey:  "sessionId",
+		}
+		cfg := Config{SessionIDKey: "sessionId", MaxLineSizeBytes: 1024 * 1024}
+		return store, locator, cfg, project, issue
+	}
+
+	t.Run("inherited by default", func(t *testing.T) {
+		store, locator, cfg, project, issue := setup(t)
+		if _, err := Duplicate(store, locator, cfg, DuplicateOptions{
+			BaseAlias: "base", NewAlias: "fork", IssueNumber: issue, Project: project,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := store.ReadSessionMeta(project, issue, "fork")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Summary != "base summary" {
+			t.Errorf("Summary=%q, want it inherited from the base session", meta.Summary)
+		}
+	})
+
+	t.Run("overridden", func(t *testing.T) {
+		store, locator, cfg, project, issue := setup(t)
+		override := "fork-specific summary"
+		if _, err := Duplicate(store, locator, cfg, DuplicateOptions{
+			BaseAlias: "base", NewAlias: "fork", IssueNumber: issue, Project: project,
+			Summary: &override,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := store.ReadSessionMeta(project, issue, "fork")
+		if meta.Summary != override {
+			t.Errorf("Summary=%q, want %q", meta.Summary, override)
+		}
+	})
+
+	t.Run("cleared with an empty override", func(t *testing.T) {
+		store, locator, cfg, project, issue := setup(t)
+		empty := ""
+		if _, err := Duplicate(store, locator, cfg, DuplicateOptions{
+			BaseAlias: "base", NewAlias: "fork", IssueNumber: issue, Project: project,
+			Summary: &empty,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := store.ReadSessionMeta(project, issue, "fork")
+		if meta.Summary != "" {
+			t.Errorf("Summary=%q, want empty", meta.Summary)
+		}
+	})
+}

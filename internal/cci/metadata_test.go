@@ -352,3 +352,140 @@ func TestFindSessionByUUID_PrefixMatch(t *testing.T) {
 		t.Error("expected nil for non-matching prefix")
 	}
 }
+
+func TestMetadataStore_RenameSessionPreservesCustomTitle(t *testing.T) {
+	dir := t.TempDir()
+	store := &MetadataStore{BaseDir: dir, Now: fixedNow}
+
+	project := "proj"
+	issue := "42"
+	os.MkdirAll(filepath.Join(dir, project, issue), 0o755)
+
+	store.WriteSessionMeta(project, issue, "old", SessionMeta{
+		Title:     "Custom human title",
+		Summary:   "investigating the flaky test",
+		SessionID: "sid-1",
+		CreatedAt: "2026-03-05T12:00:00Z",
+	})
+
+	if err := store.RenameSession(project, issue, "old", "new"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.ReadSessionMeta(project, issue, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "Custom human title" {
+		t.Errorf("Title=%q, want the custom title preserved", got.Title)
+	}
+	if got.Summary != "investigating the flaky test" {
+		t.Errorf("Summary=%q, want it preserved across rename", got.Summary)
+	}
+}
+
+func TestUpdateSessionMeta(t *testing.T) {
+	project, issue := "proj", "42"
+
+	newStore := func(t *testing.T) *MetadataStore {
+		t.Helper()
+		dir := t.TempDir()
+		store := &MetadataStore{BaseDir: dir, Now: fixedNow}
+		os.MkdirAll(filepath.Join(dir, project, issue), 0o755)
+		store.WriteSessionMeta(project, issue, "s1", SessionMeta{
+			Title:     "s1",
+			Summary:   "first note",
+			SessionID: "sid-1",
+			CreatedAt: "2026-03-05T12:00:00Z",
+		})
+		return store
+	}
+
+	str := func(s string) *string { return &s }
+
+	tests := []struct {
+		name        string
+		upd         SessionUpdate
+		wantTitle   string
+		wantSummary string
+	}{
+		{"summary only", SessionUpdate{Summary: str("second note")}, "s1", "second note"},
+		{"title only", SessionUpdate{Title: str("New Title")}, "New Title", "first note"},
+		{"both", SessionUpdate{Title: str("T"), Summary: str("S")}, "T", "S"},
+		{"append", SessionUpdate{Summary: str("more"), AppendSummary: true}, "s1", "first note\nmore"},
+		{"append empty is a no-op", SessionUpdate{Summary: str(""), AppendSummary: true}, "s1", "first note"},
+		{"clear", SessionUpdate{Summary: str("")}, "s1", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newStore(t)
+			meta, err := store.UpdateSessionMeta(project, issue, "s1", tt.upd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.Title != tt.wantTitle {
+				t.Errorf("Title=%q, want %q", meta.Title, tt.wantTitle)
+			}
+			if meta.Summary != tt.wantSummary {
+				t.Errorf("Summary=%q, want %q", meta.Summary, tt.wantSummary)
+			}
+			if meta.UpdatedAt == "" {
+				t.Error("UpdatedAt should be stamped")
+			}
+			// Fields not covered by the update must survive.
+			if meta.SessionID != "sid-1" || meta.CreatedAt != "2026-03-05T12:00:00Z" {
+				t.Errorf("unrelated fields changed: %+v", meta)
+			}
+
+			// And the change must be on disk.
+			onDisk, err := store.ReadSessionMeta(project, issue, "s1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if onDisk.Summary != tt.wantSummary || onDisk.Title != tt.wantTitle {
+				t.Errorf("on-disk meta = %+v, want title %q summary %q", onDisk, tt.wantTitle, tt.wantSummary)
+			}
+		})
+	}
+}
+
+func TestUpdateSessionMeta_NotFound(t *testing.T) {
+	dir := t.TempDir()
+	store := &MetadataStore{BaseDir: dir, Now: fixedNow}
+	s := "x"
+	if _, err := store.UpdateSessionMeta("proj", "42", "missing", SessionUpdate{Summary: &s}); err == nil {
+		t.Error("expected error for missing session")
+	}
+}
+
+func TestSessionUpdate_IsEmpty(t *testing.T) {
+	s := ""
+	if !(SessionUpdate{}).IsEmpty() {
+		t.Error("zero SessionUpdate should be empty")
+	}
+	if (SessionUpdate{Summary: &s}).IsEmpty() {
+		t.Error("update with an empty-but-set summary should not be empty")
+	}
+}
+
+func TestMetadataStore_RenameSessionStampsUpdatedAt(t *testing.T) {
+	dir := t.TempDir()
+	store := &MetadataStore{BaseDir: dir, Now: fixedNow}
+	project, issue := "proj", "42"
+	os.MkdirAll(filepath.Join(dir, project, issue), 0o755)
+	store.WriteSessionMeta(project, issue, "old", SessionMeta{
+		Title: "old", SessionID: "sid-1", CreatedAt: "2026-03-05T12:00:00Z",
+	})
+
+	if err := store.RenameSession(project, issue, "old", "new"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ReadSessionMeta(project, issue, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UpdatedAt == "" {
+		t.Error("rename should stamp updated_at like any other metadata change")
+	}
+}

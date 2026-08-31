@@ -29,6 +29,9 @@ type DuplicateOptions struct {
 	SanitizeParent bool
 	RebuildIndex   bool
 	DupPolicy      DuplicatePolicy
+	// Summary overrides the new session's summary. When nil the base session's
+	// summary is inherited; an empty string starts the fork with none.
+	Summary *string
 	// PromptFunc is called when DupPolicy is DupPolicyPrompt and alias exists.
 	// Returns "c", "r", or "k". If nil, defaults to cancel.
 	PromptFunc func(alias string) string
@@ -134,8 +137,13 @@ func Duplicate(store *MetadataStore, locator *SessionLogLocator, cfg Config, opt
 
 	// 6. Write new session meta
 	now := store.Now().Format(time.RFC3339)
+	summary := baseMeta.Summary
+	if opts.Summary != nil {
+		summary = *opts.Summary
+	}
 	newMeta := SessionMeta{
 		Title:     newAlias,
+		Summary:   summary,
 		SessionID: newSessionID,
 		CreatedAt: now,
 		Cwd:       baseMeta.Cwd,

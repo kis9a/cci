@@ -3,8 +3,10 @@ package cci
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -19,6 +21,11 @@ var ExecCommandContext = exec.CommandContext
 
 var uuidFullPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var uuidPrefixPattern = regexp.MustCompile(`^[0-9a-f]{8,}$`)
+
+// ErrSessionNotFound reports a target that resolved to no session. It is
+// distinct from an I/O failure, which must not be mistaken for "cci does not
+// manage this session".
+var ErrSessionNotFound = errors.New("session not found")
 
 // isUUID returns true if s looks like a full UUID or a hex prefix (8+ chars).
 func isUUID(s string) bool {
@@ -62,17 +69,220 @@ func (a *App) resolveByUUID(sessionID string) (*SessionLocation, error) {
 		return nil, err
 	}
 	if loc == nil {
-		return nil, fmt.Errorf("session not found for UUID %s", sessionID)
+		return nil, fmt.Errorf("%w for UUID %s", ErrSessionNotFound, sessionID)
 	}
 	return loc, nil
 }
 
-// runCreate handles: cci <IssueNumber> <alias>
-func (a *App) runCreate(ctx context.Context, issueNumber, alias string) int {
+// resolveSummary returns the summary text to store. The literal "-" reads the
+// summary from stdin, which keeps long or multi-line text out of argv.
+//
+// Reading stdin to EOF would leave nothing for a later conflict prompt or for
+// the claude child process, so when keepStdin is set the controlling terminal
+// is reopened as stdin; commands that cannot do that reject "-" instead of
+// silently losing their interactive input.
+func (a *App) resolveSummary(v string, keepStdin bool) (string, error) {
+	if v != "-" {
+		return v, nil
+	}
+	data, err := io.ReadAll(a.stdin())
+	if err != nil {
+		return "", fmt.Errorf("read summary from stdin: %w", err)
+	}
+	a.stdinConsumed = true
+	if keepStdin {
+		if err := a.restoreStdin(); err != nil {
+			return "", fmt.Errorf(`--summary - consumes stdin, which this command still needs (%v)
+hint: pass the text directly with --summary "$(cat file)", or set it afterwards with: cci set <alias> --summary -`, err)
+		}
+	}
+	return strings.TrimRight(string(data), "\n"), nil
+}
+
+// restoreStdin reopens the controlling terminal as stdin after "--summary -"
+// consumed the original one. Callers that only *might* need stdin back (the
+// conflict prompt) call this lazily, so a non-interactive run that never
+// prompts is not forced to have a terminal.
+func (a *App) restoreStdin() error {
+	if !a.stdinConsumed {
+		return nil
+	}
+	tty, err := a.openTTY()
+	if err != nil {
+		return err
+	}
+	// Deliberately not closed: it stays open as this process's stdin (and as
+	// the claude child's) for the rest of the run, and is released on exit.
+	a.Stdin = tty
+	a.stdinConsumed = false
+	return nil
+}
+
+// parseFlags parses args after moving flags ahead of positional arguments.
+// Go's flag package stops at the first non-flag argument, which would silently
+// drop the flags in the documented forms like "cci set <alias> --summary <text>".
+func (a *App) parseFlags(fs *flag.FlagSet, args []string) error {
+	// Defined here rather than stripped from argv up front, so that a global
+	// flag cannot be mistaken for the value of a preceding flag. A subcommand
+	// that defines its own flag of the same name keeps it (registering twice
+	// would panic).
+	var verbose *bool
+	if fs.Lookup("verbose") == nil {
+		verbose = fs.Bool("verbose", false, "enable verbose output")
+	}
+	if fs.Lookup("v") == nil {
+		if verbose == nil {
+			verbose = new(bool)
+		}
+		fs.BoolVar(verbose, "v", false, "enable verbose output")
+	}
+
+	permuted, err := permuteArgs(fs, args)
+	if err != nil {
+		// Mirror how the flag package reports a parse failure.
+		fmt.Fprintln(fs.Output(), err)
+		fs.Usage()
+		return err
+	}
+	if err := fs.Parse(permuted); err != nil {
+		return err
+	}
+	if verbose != nil && *verbose {
+		a.enableVerbose()
+	}
+	return nil
+}
+
+// permuteArgs returns args reordered as flags-then-positionals, preserving the
+// relative order of each group. A "--" terminator is re-emitted between the two
+// groups and everything after it is kept verbatim, so the flag package still
+// stops parsing there. It fails when a flag that takes a value has none, rather
+// than letting the reordering turn the first positional argument into that
+// value.
+func permuteArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var flags, positional []string
+	terminated := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			terminated = true
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || !strings.HasPrefix(arg, "-") {
+			positional = append(positional, arg)
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		if strings.ContainsRune(name, '=') {
+			flags = append(flags, arg) // value is attached to the flag
+			continue
+		}
+		// A non-boolean flag consumes the next argument as its value.
+		if f := fs.Lookup(name); f != nil && !isBoolFlag(f) {
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("flag needs an argument: %s", arg)
+			}
+			flags = append(flags, arg, args[i+1])
+			i++
+			continue
+		}
+		flags = append(flags, arg)
+	}
+	if terminated {
+		flags = append(flags, "--")
+	}
+	return append(flags, positional...), nil
+}
+
+func isBoolFlag(f *flag.Flag) bool {
+	bf, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && bf.IsBoolFlag()
+}
+
+// isFlagSet reports whether the named flag was explicitly passed on the command
+// line, which distinguishes an empty --summary (clear) from an omitted one (keep).
+func isFlagSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+// issueRef renders an --issue value to echo back to the user, preserving the
+// "project/issue" qualifier they supplied.
+func issueRef(issueFlag, proj, issue string) string {
+	if issueFlag != "" {
+		return issueFlag
+	}
+	if proj != "" {
+		return proj + "/" + issue
+	}
+	return issue
+}
+
+// resolveTarget resolves an alias-or-UUID target to its project, issue and alias.
+// issueFlag/projectFlag are only consulted when the target is an alias.
+func (a *App) resolveTarget(target, issueFlag, projectFlag string) (proj, issue, alias string, err error) {
+	// With an explicit --issue the search never leaves that issue: an alias of
+	// 8+ hex characters is indistinguishable from a UUID prefix, and escaping
+	// to a global lookup could act on a session in a different project.
+	if issueFlag != "" {
+		proj, issue = a.parseIssueFlag(issueFlag, projectFlag)
+		if a.store().SessionExists(proj, issue, target) {
+			return proj, issue, target, nil
+		}
+		if isUUID(target) {
+			loc, findErr := a.store().FindSessionInIssue(proj, issue, target)
+			if findErr != nil {
+				return "", "", "", findErr
+			}
+			if loc == nil {
+				return "", "", "", fmt.Errorf("%w: %s in issue %s (omit --issue to search every project)", ErrSessionNotFound, target, issue)
+			}
+			return loc.Project, loc.IssueNumber, loc.Alias, nil
+		}
+		return "", "", "", fmt.Errorf("%w: %s (issue %s)", ErrSessionNotFound, target, issue)
+	}
+	if isUUID(target) {
+		loc, locErr := a.resolveByUUID(target)
+		if locErr != nil {
+			return "", "", "", locErr
+		}
+		return loc.Project, loc.IssueNumber, loc.Alias, nil
+	}
+	return "", "", "", fmt.Errorf("--issue is required (or use UUID)")
+}
+
+// runCreate handles: cci new <IssueNumber> <alias> [--summary <text>]
+func (a *App) runCreate(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("new", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	summary := fs.String("summary", "", "session summary (\"-\" reads from stdin)")
+	if err := a.parseFlags(fs, args); err != nil {
+		return 1
+	}
+	remaining := fs.Args()
+	if len(remaining) < 2 {
+		fmt.Fprintln(a.Stderr, "usage: cci new <IssueNumber> <alias> [--summary <text>]")
+		return 1
+	}
+	issueNumber, alias := remaining[0], remaining[1]
+
 	cwd, _ := os.Getwd()
 	project, err := ResolveProjectPath(a.Config, cwd)
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: resolve project path: %v\n", err)
+		return 1
+	}
+
+	// new prompts on conflict and hands stdin to claude, so it needs it back.
+	summaryText, err := a.resolveSummary(*summary, true)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
 	}
 
@@ -83,6 +293,9 @@ func (a *App) runCreate(ctx context.Context, issueNumber, alias string) int {
 		choice := a.promptConflictPolicy(alias)
 		switch choice {
 		case "c":
+			if a.promptUnavailable {
+				return 1
+			}
 			fmt.Fprintln(a.Stdout, "cancelled")
 			return 0
 		case "r":
@@ -107,6 +320,7 @@ func (a *App) runCreate(ctx context.Context, issueNumber, alias string) int {
 	git := DetectGitInfoContext(ctx, cwd)
 	meta := SessionMeta{
 		Title:     alias,
+		Summary:   summaryText,
 		SessionID: sessionID,
 		CreatedAt: a.Now().Format(time.RFC3339),
 		Cwd:       cwd,
@@ -124,7 +338,7 @@ func (a *App) runCreate(ctx context.Context, issueNumber, alias string) int {
 	// Use git root as working directory so Claude saves JSONL in the correct project dir.
 	fmt.Fprintf(a.Stdout, "\nStarting claude session...\n")
 	cmd := ExecCommandContext(ctx, "claude", "--session-id", sessionID)
-	cmd.Stdin = os.Stdin
+	cmd.Stdin = a.stdin()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if git != nil && git.Root != "" {
@@ -138,16 +352,31 @@ func (a *App) runCreate(ctx context.Context, issueNumber, alias string) int {
 }
 
 func (a *App) promptConflictPolicy(alias string) string {
+	if err := a.restoreStdin(); err != nil {
+		a.promptUnavailable = true
+		fmt.Fprintf(a.Stderr, "session %q already exists, but stdin was consumed by --summary - and no terminal is available (%v)\n", alias, err)
+		fmt.Fprintln(a.Stderr, "hint: choose non-interactively with --replace, --keep-both or --cancel")
+		return "c"
+	}
 	fmt.Fprintf(a.Stderr, "session %q already exists. [c]ancel / [r]eplace / [k]eep both? ", alias)
-	reader := bufio.NewReader(os.Stdin)
-	line, _ := reader.ReadString('\n')
-	return strings.TrimSpace(strings.ToLower(line))
+	reader := bufio.NewReader(a.stdin())
+	line, err := reader.ReadString('\n')
+	choice := strings.TrimSpace(strings.ToLower(line))
+	if err != nil && choice == "" {
+		// stdin is closed or redirected from /dev/null: nobody answered, so
+		// this is a failure rather than a cancel the user chose.
+		a.promptUnavailable = true
+		fmt.Fprintf(a.Stderr, "\nno answer on stdin (%v)\n", err)
+		fmt.Fprintln(a.Stderr, "hint: choose non-interactively with --replace, --keep-both or --cancel")
+		return "c"
+	}
+	return choice
 }
 
 // importSession imports an unmanaged claude session into CCI.
 // It locates the JSONL file by session ID, extracts the full session ID,
 // and creates CCI metadata.
-func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issueNumber, alias string) (*SessionLocation, error) {
+func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issueNumber, alias, summary string) (*SessionLocation, error) {
 	locator := a.locator()
 
 	// Try to find the full session ID from JSONL files
@@ -183,6 +412,7 @@ func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issue
 
 	meta := SessionMeta{
 		Title:     alias,
+		Summary:   summary,
 		SessionID: fullSessionID,
 		CreatedAt: a.Now().Format(time.RFC3339),
 		Cwd:       cwd,
@@ -209,13 +439,14 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 	fs.SetOutput(a.Stderr)
 	issueNum := fs.String("issue", "", "issue number (required)")
 	project := fs.String("project", "", "project name")
-	if err := fs.Parse(args); err != nil {
+	summary := fs.String("summary", "", "session summary (\"-\" reads from stdin)")
+	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 
 	remaining := fs.Args()
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <number> [alias]")
+		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <number> [alias] [--summary <text>]")
 		return 1
 	}
 	if *issueNum == "" {
@@ -231,7 +462,13 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 
 	proj, issue := a.parseIssueFlag(*issueNum, *project)
 
-	loc, err := a.importSession(ctx, sessionIDPrefix, proj, issue, alias)
+	summaryText, err := a.resolveSummary(*summary, false)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
+	loc, err := a.importSession(ctx, sessionIDPrefix, proj, issue, alias, summaryText)
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
@@ -254,7 +491,8 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 	replace := fs.Bool("replace", false, "overwrite existing session on conflict")
 	keepBoth := fs.Bool("keep-both", false, "auto-suffix on conflict")
 	cancel := fs.Bool("cancel", false, "abort on conflict")
-	if err := fs.Parse(args); err != nil {
+	summary := fs.String("summary", "", "summary for the new session (\"-\" reads from stdin; defaults to the base session's summary)")
+	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 
@@ -264,51 +502,50 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	var baseAlias, newAlias string
-	var proj string
+	var baseAlias, newAlias, proj string
+	if len(remaining) >= 2 {
+		newAlias = remaining[1]
+	}
 
-	// UUID mode: cci duplicate <UUID> [<new_alias>]
-	if isUUID(remaining[0]) {
-		loc, err := a.resolveByUUID(remaining[0])
-		if err != nil {
-			// Fallback: try to find unmanaged session and auto-import
-			if *issueNum == "" {
-				fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
-				fmt.Fprintln(a.Stderr, "hint: session not managed by cci. Use --issue <number> to auto-import, or run: cci import <session_id> --issue <number>")
-				return 1
-			}
-			var parsedIssue string
-			proj, parsedIssue = a.parseIssueFlag(*issueNum, *project)
-			*issueNum = parsedIssue
-			fmt.Fprintf(a.Stderr, "session not in cci, auto-importing...\n")
-			imported, importErr := a.importSession(ctx, remaining[0], proj, *issueNum, "")
-			if importErr != nil {
-				fmt.Fprintf(a.Stderr, "ERROR: auto-import failed: %v\n", importErr)
-				return 1
-			}
-			fmt.Fprintf(a.Stderr, "imported: %s/%s/%s (session_id: %s)\n", proj, *issueNum, imported.Alias, imported.Meta.SessionID)
-			loc = imported
+	// The base is resolved exactly like every other target (alias, or UUID
+	// scoped by --issue when it is given); a UUID that cci does not manage yet
+	// falls back to auto-import.
+	proj, issue, alias, err := a.resolveTarget(remaining[0], *issueNum, *project)
+	switch {
+	case err == nil:
+		baseAlias, *issueNum = alias, issue
+	case isUUID(remaining[0]) && *issueNum != "" && errors.Is(err, ErrSessionNotFound):
+		// Not in the named issue. Importing it there would create a second
+		// metadata record for one session_id, so only a session cci does not
+		// manage at all may be auto-imported. A failed lookup is not proof of
+		// that, so it stops the command rather than falling through.
+		existing, findErr := a.store().FindSessionByUUIDAnyProject(remaining[0])
+		if findErr != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: cannot check whether %s is already managed: %v\n", remaining[0], findErr)
+			return 1
 		}
-		baseAlias = loc.Alias
-		if *issueNum == "" {
-			*issueNum = loc.IssueNumber
-		}
-		proj = loc.Project
-		if len(remaining) >= 2 {
-			newAlias = remaining[1]
-		}
-	} else {
-		baseAlias = remaining[0]
-		if len(remaining) >= 2 {
-			newAlias = remaining[1]
-		}
-		if *issueNum == "" {
-			fmt.Fprintln(a.Stderr, "ERROR: --issue is required for duplicate (or use UUID)")
+		if existing != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: session %s is already managed as %s (issue %s)\n", remaining[0], existing.Alias, existing.IssueNumber)
+			fmt.Fprintf(a.Stderr, "hint: duplicate it with --issue %s, or omit --issue\n", existing.IssueNumber)
 			return 1
 		}
 		var parsedIssue string
 		proj, parsedIssue = a.parseIssueFlag(*issueNum, *project)
 		*issueNum = parsedIssue
+		fmt.Fprintf(a.Stderr, "session not in cci, auto-importing...\n")
+		imported, importErr := a.importSession(ctx, remaining[0], proj, *issueNum, "", "")
+		if importErr != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: auto-import failed: %v\n", importErr)
+			return 1
+		}
+		fmt.Fprintf(a.Stderr, "imported: %s/%s/%s (session_id: %s)\n", proj, *issueNum, imported.Alias, imported.Meta.SessionID)
+		baseAlias = imported.Alias
+	default:
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		if isUUID(remaining[0]) && errors.Is(err, ErrSessionNotFound) {
+			fmt.Fprintln(a.Stderr, "hint: session not managed by cci. Use --issue <number> to auto-import, or run: cci import <session_id> --issue <number>")
+		}
+		return 1
 	}
 
 	locator := a.locator()
@@ -331,6 +568,18 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 
 	issueTitle := FetchIssueTitleContext(ctx, *issueNum)
 
+	var summaryOverride *string
+	if isFlagSet(fs, "summary") {
+		// Only the interactive conflict prompt might need stdin back, and it
+		// restores the terminal itself if it is ever reached.
+		text, err := a.resolveSummary(*summary, false)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		summaryOverride = &text
+	}
+
 	result, err := Duplicate(a.store(), locator, a.Config, DuplicateOptions{
 		BaseAlias:      baseAlias,
 		NewAlias:       newAlias,
@@ -340,6 +589,7 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 		SanitizeParent: *sanitize,
 		RebuildIndex:   *rebuildIdx,
 		DupPolicy:      dupPolicy,
+		Summary:        summaryOverride,
 		PromptFunc:     a.promptConflictPolicy,
 	})
 	if err != nil {
@@ -347,6 +597,9 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 		return 1
 	}
 	if result.Cancelled {
+		if a.promptUnavailable {
+			return 1
+		}
 		fmt.Fprintln(a.Stdout, "cancelled")
 		return 0
 	}
@@ -367,7 +620,7 @@ func (a *App) runMv(_ context.Context, args []string) int {
 	fs.SetOutput(a.Stderr)
 	issueNum := fs.String("issue", "", "issue number")
 	project := fs.String("project", "", "project name")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 	remaining := fs.Args()
@@ -376,31 +629,91 @@ func (a *App) runMv(_ context.Context, args []string) int {
 		return 1
 	}
 
-	var proj, issue, oldAlias string
-
-	if isUUID(remaining[0]) {
-		loc, err := a.resolveByUUID(remaining[0])
-		if err != nil {
-			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
-			return 1
-		}
-		proj = loc.Project
-		issue = loc.IssueNumber
-		oldAlias = loc.Alias
-	} else {
-		if *issueNum == "" {
-			fmt.Fprintln(a.Stderr, "ERROR: --issue is required (or use UUID)")
-			return 1
-		}
-		oldAlias = remaining[0]
-		proj, issue = a.parseIssueFlag(*issueNum, *project)
+	proj, issue, oldAlias, err := a.resolveTarget(remaining[0], *issueNum, *project)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
 	}
 
 	if err := a.store().RenameSession(proj, issue, oldAlias, remaining[1]); err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		if errors.Is(err, ErrSessionExists) {
+			fmt.Fprintf(a.Stderr, "hint: pick another name, or remove it first with: cci rm %s --issue %s\n",
+				remaining[1], issueRef(*issueNum, proj, issue))
+		}
 		return 1
 	}
 	fmt.Fprintf(a.Stdout, "renamed: %s -> %s\n", oldAlias, remaining[1])
+	return 0
+}
+
+// runSet handles: cci set <alias|UUID> [--title <text>] [--summary <text>] [--append]
+// It updates session metadata in place without touching the JSONL log, so an
+// agent can record or refine what a session is about at any time.
+func (a *App) runSet(_ context.Context, args []string) int {
+	fs := flag.NewFlagSet("set", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	issueNum := fs.String("issue", "", "issue number")
+	project := fs.String("project", "", "project name")
+	title := fs.String("title", "", "new title")
+	summary := fs.String("summary", "", "session summary (\"-\" reads from stdin; empty string clears it)")
+	appendSummary := fs.Bool("append", false, "append to the existing summary instead of replacing it")
+	if err := a.parseFlags(fs, args); err != nil {
+		return 1
+	}
+	remaining := fs.Args()
+	if len(remaining) < 1 {
+		fmt.Fprintln(a.Stderr, "usage: cci set <alias|UUID> [--title <text>] [--summary <text>] [--append] [--issue <number>]")
+		return 1
+	}
+
+	if !isFlagSet(fs, "title") && !isFlagSet(fs, "summary") {
+		fmt.Fprintln(a.Stderr, "ERROR: nothing to update: pass --title and/or --summary")
+		return 1
+	}
+	if *appendSummary && !isFlagSet(fs, "summary") {
+		fmt.Fprintln(a.Stderr, "ERROR: --append has nothing to append: pass --summary <text>")
+		return 1
+	}
+
+	// Resolve and check the target before reading stdin: "--summary -" cannot
+	// be replayed, so a mistyped alias must not swallow the text first.
+	proj, issue, alias, err := a.resolveTarget(remaining[0], *issueNum, *project)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
+	var upd SessionUpdate
+	if isFlagSet(fs, "title") {
+		upd.Title = title
+		upd.PinTitle = true
+	}
+	if isFlagSet(fs, "summary") {
+		text, err := a.resolveSummary(*summary, false)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		if *appendSummary && text == "" {
+			fmt.Fprintln(a.Stderr, "ERROR: --append has nothing to append: the summary text is empty")
+			return 1
+		}
+		upd.Summary = &text
+		upd.AppendSummary = *appendSummary
+	}
+
+	meta, err := a.store().UpdateSessionMeta(proj, issue, alias, upd)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(a.Stdout, "updated: %s\n", alias)
+	fmt.Fprintf(a.Stdout, "Title:      %s\n", meta.Title)
+	if meta.Summary != "" {
+		fmt.Fprintf(a.Stdout, "Summary:    %s\n", indentBlock(meta.Summary))
+	}
 	return 0
 }
 
@@ -410,7 +723,7 @@ func (a *App) runShow(_ context.Context, args []string) int {
 	fs.SetOutput(a.Stderr)
 	issueNum := fs.String("issue", "", "issue number")
 	project := fs.String("project", "", "project name")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 	remaining := fs.Args()
@@ -419,32 +732,26 @@ func (a *App) runShow(_ context.Context, args []string) int {
 		return 1
 	}
 
-	var meta SessionMeta
-	var err error
-
-	if isUUID(remaining[0]) {
-		loc, locErr := a.resolveByUUID(remaining[0])
-		if locErr != nil {
-			fmt.Fprintf(a.Stderr, "ERROR: %v\n", locErr)
-			return 1
-		}
-		meta = loc.Meta
-	} else {
-		if *issueNum == "" {
-			fmt.Fprintln(a.Stderr, "ERROR: --issue is required (or use UUID)")
-			return 1
-		}
-		proj, issue := a.parseIssueFlag(*issueNum, *project)
-		meta, err = a.store().ReadSessionMeta(proj, issue, remaining[0])
-		if err != nil {
-			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
-			return 1
-		}
+	proj, issue, alias, err := a.resolveTarget(remaining[0], *issueNum, *project)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	meta, err := a.store().ReadSessionMeta(proj, issue, alias)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
 	}
 
 	fmt.Fprintf(a.Stdout, "Title:      %s\n", meta.Title)
 	fmt.Fprintf(a.Stdout, "SessionID:  %s\n", meta.SessionID)
 	fmt.Fprintf(a.Stdout, "CreatedAt:  %s\n", meta.CreatedAt)
+	if meta.UpdatedAt != "" {
+		fmt.Fprintf(a.Stdout, "UpdatedAt:  %s\n", meta.UpdatedAt)
+	}
+	if meta.Summary != "" {
+		fmt.Fprintf(a.Stdout, "Summary:    %s\n", indentBlock(meta.Summary))
+	}
 	if meta.Cwd != "" {
 		fmt.Fprintf(a.Stdout, "Cwd:        %s\n", meta.Cwd)
 	}
@@ -465,7 +772,7 @@ func (a *App) runList(_ context.Context, args []string) int {
 	project := fs.String("project", "", "project name")
 	all := fs.Bool("all", false, "list across all projects")
 	limit := fs.Int("limit", 30, "max number of issues to display")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 
@@ -536,7 +843,10 @@ func (a *App) printIssueList(items []IssueWithSessions, project string) {
 			if len(shortID) >= 8 {
 				shortID = shortID[:8]
 			}
-			fmt.Fprintf(a.Stdout, "  %s  %s\n", shortID, s.Alias)
+			fmt.Fprintf(a.Stdout, "  %-8s  %s\n", shortID, s.Alias)
+			if line := firstLine(s.Summary); line != "" {
+				fmt.Fprintf(a.Stdout, "  %-8s  %s\n", "", line)
+			}
 		}
 	}
 }
@@ -547,7 +857,7 @@ func (a *App) runRm(_ context.Context, args []string) int {
 	fs.SetOutput(a.Stderr)
 	issueNum := fs.String("issue", "", "issue number")
 	project := fs.String("project", "", "project name")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 	remaining := fs.Args()
@@ -591,26 +901,11 @@ func (a *App) runRm(_ context.Context, args []string) int {
 
 	exitCode := 0
 	for _, target := range remaining {
-		var proj, issue, alias string
-
-		if isUUID(target) {
-			loc, err := a.resolveByUUID(target)
-			if err != nil {
-				fmt.Fprintf(a.Stderr, "ERROR: %s: %v\n", target, err)
-				exitCode = 1
-				continue
-			}
-			proj = loc.Project
-			issue = loc.IssueNumber
-			alias = loc.Alias
-		} else {
-			if *issueNum == "" {
-				fmt.Fprintf(a.Stderr, "ERROR: %s: --issue is required (or use UUID)\n", target)
-				exitCode = 1
-				continue
-			}
-			alias = target
-			proj, issue = a.parseIssueFlag(*issueNum, *project)
+		proj, issue, alias, err := a.resolveTarget(target, *issueNum, *project)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: %s: %v\n", target, err)
+			exitCode = 1
+			continue
 		}
 
 		if err := a.store().DeleteSession(proj, issue, alias); err != nil {
@@ -639,7 +934,7 @@ func (a *App) runResume(ctx context.Context, args []string) int {
 	fullID := loc.Meta.SessionID
 	fmt.Fprintf(a.Stdout, "resuming: %s (%s)\n", loc.Alias, fullID)
 	cmd := ExecCommandContext(ctx, "claude", "--resume", fullID)
-	cmd.Stdin = os.Stdin
+	cmd.Stdin = a.stdin()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if loc.Meta.Cwd != "" {
@@ -705,4 +1000,20 @@ func (a *App) runIndex(_ context.Context, args []string) int {
 	}
 	fmt.Fprintln(a.Stdout, "index rebuilt successfully")
 	return 0
+}
+
+// indentBlock aligns the continuation lines of a multi-line value under the
+// "Summary:    " label used by show/set output.
+func indentBlock(s string) string {
+	return strings.ReplaceAll(s, "\n", "\n            ")
+}
+
+// firstLine returns the first non-empty line of s, for one-line list output.
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			return t
+		}
+	}
+	return ""
 }
