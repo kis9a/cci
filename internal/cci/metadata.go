@@ -65,6 +65,9 @@ func (s *MetadataStore) IssueDir(project, issueNumber string) string {
 
 // EnsureIssueDir creates issue directory and .metadata.json if not exists.
 func (s *MetadataStore) EnsureIssueDir(project, issueNumber, title string) error {
+	if err := ValidateIssueKey(issueNumber); err != nil {
+		return err
+	}
 	dir := s.IssueDir(project, issueNumber)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create issue dir: %w", err)

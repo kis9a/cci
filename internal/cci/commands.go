@@ -35,7 +35,8 @@ func isUUID(s string) bool {
 // parseIssueFlag parses a "project/issue" or plain "issue" value from --issue flag.
 // If the value contains "/", the part before is the project and the part after is the issue.
 // projectFlag is the value of --project; if non-empty it takes precedence.
-func (a *App) parseIssueFlag(issueFlag, projectFlag string) (proj, issue string) {
+// The issue part must be a valid issue key (see ValidateIssueKey).
+func (a *App) parseIssueFlag(issueFlag, projectFlag string) (proj, issue string, err error) {
 	issue = issueFlag
 	proj = projectFlag
 	if proj == "" {
@@ -48,7 +49,10 @@ func (a *App) parseIssueFlag(issueFlag, projectFlag string) (proj, issue string)
 		cwd, _ := os.Getwd()
 		proj, _ = ResolveProjectPath(a.Config, cwd)
 	}
-	return proj, issue
+	if err := ValidateIssueKey(issue); err != nil {
+		return "", "", err
+	}
+	return proj, issue, nil
 }
 
 // resolveByUUID looks up a session by UUID in CCI_BASE and returns its location.
@@ -231,7 +235,10 @@ func (a *App) resolveTarget(target, issueFlag, projectFlag string) (proj, issue,
 	// 8+ hex characters is indistinguishable from a UUID prefix, and escaping
 	// to a global lookup could act on a session in a different project.
 	if issueFlag != "" {
-		proj, issue = a.parseIssueFlag(issueFlag, projectFlag)
+		proj, issue, err = a.parseIssueFlag(issueFlag, projectFlag)
+		if err != nil {
+			return "", "", "", err
+		}
 		if a.store().SessionExists(proj, issue, target) {
 			return proj, issue, target, nil
 		}
@@ -257,7 +264,7 @@ func (a *App) resolveTarget(target, issueFlag, projectFlag string) (proj, issue,
 	return "", "", "", fmt.Errorf("--issue is required (or use UUID)")
 }
 
-// runCreate handles: cci new <IssueNumber> <alias> [--summary <text>]
+// runCreate handles: cci new <issue> <alias> [--summary <text>]
 func (a *App) runCreate(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("new", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
@@ -267,10 +274,14 @@ func (a *App) runCreate(ctx context.Context, args []string) int {
 	}
 	remaining := fs.Args()
 	if len(remaining) < 2 {
-		fmt.Fprintln(a.Stderr, "usage: cci new <IssueNumber> <alias> [--summary <text>]")
+		fmt.Fprintln(a.Stderr, "usage: cci new <issue> <alias> [--summary <text>]")
 		return 1
 	}
 	issueNumber, alias := remaining[0], remaining[1]
+	if err := ValidateIssueKey(issueNumber); err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
 
 	cwd, _ := os.Getwd()
 	project, err := ResolveProjectPath(a.Config, cwd)
@@ -433,11 +444,11 @@ func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issue
 	}, nil
 }
 
-// runImport handles: cci import <session_id> --issue <number> [alias]
+// runImport handles: cci import <session_id> --issue <issue> [alias]
 func (a *App) runImport(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	issueNum := fs.String("issue", "", "issue number (required)")
+	issueNum := fs.String("issue", "", "issue number or key (required)")
 	project := fs.String("project", "", "project name")
 	summary := fs.String("summary", "", "session summary (\"-\" reads from stdin)")
 	if err := a.parseFlags(fs, args); err != nil {
@@ -446,7 +457,7 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 
 	remaining := fs.Args()
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <number> [alias] [--summary <text>]")
+		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <issue> [alias] [--summary <text>]")
 		return 1
 	}
 	if *issueNum == "" {
@@ -460,7 +471,11 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 		alias = remaining[1]
 	}
 
-	proj, issue := a.parseIssueFlag(*issueNum, *project)
+	proj, issue, err := a.parseIssueFlag(*issueNum, *project)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
 
 	summaryText, err := a.resolveSummary(*summary, false)
 	if err != nil {
@@ -483,7 +498,7 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 func (a *App) runDuplicate(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("duplicate", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	issueNum := fs.String("issue", "", "issue number")
+	issueNum := fs.String("issue", "", "issue number or key")
 	project := fs.String("project", "", "project name")
 	sanitize := fs.Bool("sanitize-parent", false, "clear unresolved parentUuid")
 	rebuildIdx := fs.Bool("rebuild-index", false, "rebuild index before locate")
@@ -498,7 +513,7 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 
 	remaining := fs.Args()
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci duplicate <base_alias|UUID> [<new_alias>] [--issue <number>]")
+		fmt.Fprintln(a.Stderr, "usage: cci duplicate <base_alias|UUID> [<new_alias>] [--issue <issue>]")
 		return 1
 	}
 
@@ -530,7 +545,12 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 			return 1
 		}
 		var parsedIssue string
-		proj, parsedIssue = a.parseIssueFlag(*issueNum, *project)
+		var parseErr error
+		proj, parsedIssue, parseErr = a.parseIssueFlag(*issueNum, *project)
+		if parseErr != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: %v\n", parseErr)
+			return 1
+		}
 		*issueNum = parsedIssue
 		fmt.Fprintf(a.Stderr, "session not in cci, auto-importing...\n")
 		imported, importErr := a.importSession(ctx, remaining[0], proj, *issueNum, "", "")
@@ -543,7 +563,7 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 	default:
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		if isUUID(remaining[0]) && errors.Is(err, ErrSessionNotFound) {
-			fmt.Fprintln(a.Stderr, "hint: session not managed by cci. Use --issue <number> to auto-import, or run: cci import <session_id> --issue <number>")
+			fmt.Fprintln(a.Stderr, "hint: session not managed by cci. Use --issue <issue> to auto-import, or run: cci import <session_id> --issue <issue>")
 		}
 		return 1
 	}
@@ -618,14 +638,14 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 func (a *App) runMv(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("mv", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	issueNum := fs.String("issue", "", "issue number")
+	issueNum := fs.String("issue", "", "issue number or key")
 	project := fs.String("project", "", "project name")
 	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 	remaining := fs.Args()
 	if len(remaining) < 2 {
-		fmt.Fprintln(a.Stderr, "usage: cci mv <old_alias|UUID> <new_alias> [--issue <number>]")
+		fmt.Fprintln(a.Stderr, "usage: cci mv <old_alias|UUID> <new_alias> [--issue <issue>]")
 		return 1
 	}
 
@@ -653,7 +673,7 @@ func (a *App) runMv(_ context.Context, args []string) int {
 func (a *App) runSet(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("set", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	issueNum := fs.String("issue", "", "issue number")
+	issueNum := fs.String("issue", "", "issue number or key")
 	project := fs.String("project", "", "project name")
 	title := fs.String("title", "", "new title")
 	summary := fs.String("summary", "", "session summary (\"-\" reads from stdin; empty string clears it)")
@@ -663,7 +683,7 @@ func (a *App) runSet(_ context.Context, args []string) int {
 	}
 	remaining := fs.Args()
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci set <alias|UUID> [--title <text>] [--summary <text>] [--append] [--issue <number>]")
+		fmt.Fprintln(a.Stderr, "usage: cci set <alias|UUID> [--title <text>] [--summary <text>] [--append] [--issue <issue>]")
 		return 1
 	}
 
@@ -721,14 +741,14 @@ func (a *App) runSet(_ context.Context, args []string) int {
 func (a *App) runShow(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	issueNum := fs.String("issue", "", "issue number")
+	issueNum := fs.String("issue", "", "issue number or key")
 	project := fs.String("project", "", "project name")
 	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 	remaining := fs.Args()
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci show <alias|UUID> [--issue <number>]")
+		fmt.Fprintln(a.Stderr, "usage: cci show <alias|UUID> [--issue <issue>]")
 		return 1
 	}
 
@@ -764,8 +784,9 @@ func (a *App) runShow(_ context.Context, args []string) int {
 	return 0
 }
 
-// runList handles: cci list
-// Shows all issues with their child sessions, sorted by most recent session date descending.
+// runList handles: cci list [<issue>] [--all] [--project <name>]
+// Shows issues with their child sessions, sorted by most recent session date
+// descending. With <issue> ("issue" or "project/issue") only that issue is shown.
 func (a *App) runList(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
@@ -775,23 +796,52 @@ func (a *App) runList(_ context.Context, args []string) int {
 	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
+	remaining := fs.Args()
+	if len(remaining) > 1 {
+		fmt.Fprintln(a.Stderr, "usage: cci list [<issue>] [--all] [--project <name>]")
+		return 1
+	}
 
 	store := a.store()
 
 	if *all {
-		return a.listAllProjects(store, *limit)
+		if len(remaining) == 1 {
+			if err := ValidateIssueKey(remaining[0]); err != nil {
+				fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+				return 1
+			}
+			return a.listAllProjects(store, *limit, remaining[0])
+		}
+		return a.listAllProjects(store, *limit, "")
 	}
 
-	proj := *project
-	if proj == "" {
-		cwd, _ := os.Getwd()
-		proj, _ = ResolveProjectPath(a.Config, cwd)
+	var proj, issue string
+	if len(remaining) == 1 {
+		var err error
+		proj, issue, err = a.parseIssueFlag(remaining[0], *project)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+	} else {
+		proj = *project
+		if proj == "" {
+			cwd, _ := os.Getwd()
+			proj, _ = ResolveProjectPath(a.Config, cwd)
+		}
 	}
 
 	items, err := store.ListAll(proj)
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
+	}
+	if issue != "" {
+		items = filterIssue(items, issue)
+		if len(items) == 0 {
+			fmt.Fprintf(a.Stderr, "issue not found: %s\n", issue)
+			return 1
+		}
 	}
 	if len(items) == 0 {
 		fmt.Fprintln(a.Stdout, "no issues found")
@@ -806,11 +856,35 @@ func (a *App) runList(_ context.Context, args []string) int {
 	return 0
 }
 
-func (a *App) listAllProjects(store *MetadataStore, limit int) int {
+// filterIssue keeps only the entry for the given issue key.
+func filterIssue(items []IssueWithSessions, issue string) []IssueWithSessions {
+	var out []IssueWithSessions
+	for _, it := range items {
+		if it.IssueNumber == issue {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (a *App) listAllProjects(store *MetadataStore, limit int, issue string) int {
 	items, err := store.ListAllCrossProject()
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
+	}
+	if issue != "" {
+		var filtered []IssueWithSessionsProject
+		for _, it := range items {
+			if it.IssueNumber == issue {
+				filtered = append(filtered, it)
+			}
+		}
+		if len(filtered) == 0 {
+			fmt.Fprintf(a.Stderr, "issue not found: %s\n", issue)
+			return 1
+		}
+		items = filtered
 	}
 	if len(items) == 0 {
 		fmt.Fprintln(a.Stdout, "no issues found")
@@ -851,20 +925,24 @@ func (a *App) printIssueList(items []IssueWithSessions, project string) {
 	}
 }
 
-// runRm handles: cci rm <alias|UUID> [--issue <number>]
+// runRm handles: cci rm <alias|UUID> [--issue <issue>]
 func (a *App) runRm(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	issueNum := fs.String("issue", "", "issue number")
+	issueNum := fs.String("issue", "", "issue number or key")
 	project := fs.String("project", "", "project name")
 	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 	remaining := fs.Args()
 
-	// cci rm --issue <number>: delete all sessions under the issue
+	// cci rm --issue <issue>: delete all sessions under the issue
 	if len(remaining) == 0 && *issueNum != "" {
-		proj, issue := a.parseIssueFlag(*issueNum, *project)
+		proj, issue, err := a.parseIssueFlag(*issueNum, *project)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
 		sessions, err := a.store().ListSessions(proj, issue)
 		if err != nil {
 			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
@@ -895,7 +973,7 @@ func (a *App) runRm(_ context.Context, args []string) int {
 	}
 
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci rm <alias|UUID>... [--issue <number>]")
+		fmt.Fprintln(a.Stderr, "usage: cci rm <alias|UUID>... [--issue <issue>]")
 		return 1
 	}
 

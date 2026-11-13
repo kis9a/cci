@@ -19,11 +19,14 @@ go install github.com/kis9a/cci/cmd/cci@latest
 ## Basic Flow
 
 ```bash
-cci new <issue_number> <alias>   # Create a session
+cci new <issue> <alias>          # Create a session
 claude --resume <session_id>     # Resume in Claude Code
 cci duplicate <base> [new]       # Fork a session
 cci set <alias|UUID> --summary "what this session is about"
 ```
+
+`<issue>` is either a GitHub issue number or any key for work that has no issue
+(see [Issue keys](#issue-keys)).
 
 `title` and `summary` are both optional free-form metadata: `summary` is meant
 for a description of what a session is doing, written or updated at any time.
@@ -33,23 +36,24 @@ for a description of what a session is doing, written or updated at any time.
 ### create
 
 ```bash
-cci new <issue_number> <alias> [--summary <text>]
+cci new <issue> <alias> [--summary <text>]
 ```
 
 Creates an issue directory and session metadata.
+When `<issue>` is a number, the issue title is fetched with `gh`.
 If the alias already exists, prompts for `[c]ancel / [r]eplace / [k]eep both`.
 
 ### duplicate
 
 ```bash
-cci duplicate <base_alias> [<new_alias>] --issue <number> [options]
+cci duplicate <base_alias> [<new_alias>] --issue <issue> [options]
 ```
 
 Clones the base session's JSONL, remapping all `uuid` / `parentUuid` values to new UUIDs.
 
 | Option | Description |
 |--------|-------------|
-| `--issue <number>` | **Required.** Issue number |
+| `--issue <issue>` | **Required.** Issue number or key |
 | `--project <name>` | Project name (inferred from cwd if omitted) |
 | `--replace` | Overwrite on conflict |
 | `--keep-both` | Auto-suffix on conflict |
@@ -65,14 +69,14 @@ If `new_alias` is omitted, `<base>__dup-YYYYMMDD-HHMMSS` is generated automatica
 
 ```bash
 cci list                          # List issues
-cci list <issue_number>           # List sessions for an issue
+cci list <issue>           # List sessions for an issue
 cci list --project <name>         # Specify project
 ```
 
 ### show
 
 ```bash
-cci show <alias> --issue <number>
+cci show <alias> --issue <issue>
 ```
 
 Displays session metadata details.
@@ -80,7 +84,7 @@ Displays session metadata details.
 ### mv
 
 ```bash
-cci mv <old_alias> <new_alias> --issue <number>
+cci mv <old_alias> <new_alias> --issue <issue>
 ```
 
 Renames a session alias. The title follows the new alias unless it was set
@@ -91,7 +95,7 @@ rather than overwriting it; renaming to the same name is a no-op.
 ### set
 
 ```bash
-cci set <alias|UUID> [--title <text>] [--summary <text>] [--append] [--issue <number>]
+cci set <alias|UUID> [--title <text>] [--summary <text>] [--append] [--issue <issue>]
 ```
 
 Updates a session's `title` and/or `summary` in place, stamping `updated_at`.
@@ -103,7 +107,7 @@ session's description can be written and refined at any point during its life.
 | `--title <text>` | Set the human-readable title (independent of the alias) |
 | `--summary <text>` | Set the summary. `-` reads it from stdin; `""` clears it |
 | `--append` | Append to the existing summary instead of replacing it |
-| `--issue <number>` | Issue number (not needed when the target is a UUID) |
+| `--issue <issue>` | Issue number or key (not needed when the target is a UUID) |
 
 ```bash
 cci set review-a --issue 1234 --summary "Repro of the flaky checkout test"
@@ -148,12 +152,30 @@ cci index rebuild
 
 Rebuilds the sessionId-to-JSONL-path index.
 
+## Issue keys
+
+Sessions are grouped by an issue key, which is one of:
+
+- **A GitHub issue number** (`1234`): `cci new` / `import` / `duplicate` fetch the
+  issue title with `gh issue view`.
+- **Any free-form key** for work without an issue (`refactor-auth`,
+  `spike_2026.11`): `gh` is not called, and `cci list` shows the key with no title.
+
+A key becomes a directory name, so it must match `[A-Za-z0-9][A-Za-z0-9._-]*`
+(max 128 chars). `/` is not allowed: in `--issue` it separates the project
+(`--issue myproj/refactor-auth`).
+
+```bash
+cci new refactor-auth main
+cci show main --issue refactor-auth
+```
+
 ## Directory Structure
 
 ```
 $CCI_BASE/
   <project>/
-    <issue_number>/
+    <issue>/
       .metadata.json          # Issue metadata
       <alias>.json            # Session metadata
   .index/

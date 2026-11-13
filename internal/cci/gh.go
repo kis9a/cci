@@ -13,7 +13,11 @@ func FetchIssueTitle(issueNumber string) string {
 }
 
 // FetchIssueTitleContext is like FetchIssueTitle but accepts a context for cancellation.
+// Free-form issue keys (anything but digits) have no GitHub issue, so gh is not called.
 func FetchIssueTitleContext(ctx context.Context, issueNumber string) string {
+	if !isIssueNumber(issueNumber) {
+		return ""
+	}
 	cmd := exec.CommandContext(ctx, "gh", "issue", "view", issueNumber, "--json", "title", "-q", ".title")
 	out, err := cmd.Output()
 	if err != nil {

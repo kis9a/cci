@@ -162,8 +162,8 @@ Usage:
   cci [--verbose] <command> [args...]
 
 Commands:
-  new <IssueNumber> <alias>               Create session metadata and launch claude
-  import <session_id> --issue <number>   Import an existing claude session into cci
+  new <issue> <alias>                    Create session metadata and launch claude
+  import <session_id> --issue <issue>    Import an existing claude session into cci
   cp <base_alias|UUID> [<new>]           Duplicate a session (alias: dup)
   mv <old_alias|UUID> <new_alias>        Rename a session
   set <alias|UUID> [--title|--summary]   Update a session's title and/or summary
@@ -172,14 +172,17 @@ Commands:
   show <alias|UUID>                      Show session metadata
   log <UUID>                             Show JSONL file path for a session
   config                                 Show current configuration
-  list [--all]                            List all issues and sessions
+  list [<issue>] [--all]                 List issues and sessions (one issue with <issue>)
   index rebuild                          Rebuild session index
 
 Global Options:
   --verbose, -v           Enable verbose output
 
 Command Options:
-  --issue <number>        Specify issue number (not needed with UUID)
+  --issue <issue>         Specify issue number or key (not needed with UUID)
+
+  <issue> is a GitHub issue number (title fetched via gh) or any key for
+  work without an issue: letters, digits, '.', '_', '-' (e.g. refactor-auth)
   --project <name>        Specify project name
   --title <text>          Set the session title (set)
   --summary <text>        Set the session summary ("-" reads stdin; new/import/cp/set)
