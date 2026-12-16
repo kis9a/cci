@@ -3,6 +3,7 @@ package cci
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -784,58 +785,72 @@ func (a *App) runShow(_ context.Context, args []string) int {
 	return 0
 }
 
-// runList handles: cci list [<issue>] [--all] [--project <name>]
+// runList handles: cci list [<issue>] [--all] [--project <name>] [--limit <n>] [--json] [--agents]
 // Shows issues with their child sessions, sorted by most recent session date
 // descending. With <issue> ("issue" or "project/issue") only that issue is shown.
-func (a *App) runList(_ context.Context, args []string) int {
+// --json prints the same selection as JSON; --agents adds the running claude
+// agent (from "claude agents --json") of each session.
+func (a *App) runList(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	project := fs.String("project", "", "project name")
 	all := fs.Bool("all", false, "list across all projects")
 	limit := fs.Int("limit", 30, "max number of issues to display")
+	asJSON := fs.Bool("json", false, "print as JSON")
+	withAgents := fs.Bool("agents", false, "show running claude agents")
 	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 	remaining := fs.Args()
 	if len(remaining) > 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci list [<issue>] [--all] [--project <name>]")
+		fmt.Fprintln(a.Stderr, "usage: cci list [<issue>] [--all] [--project <name>] [--limit <n>] [--json] [--agents]")
 		return 1
 	}
 
 	store := a.store()
 
+	var items []IssueWithSessionsProject
+	var issue string
 	if *all {
 		if len(remaining) == 1 {
-			if err := ValidateIssueKey(remaining[0]); err != nil {
+			issue = remaining[0]
+			if err := ValidateIssueKey(issue); err != nil {
 				fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 				return 1
 			}
-			return a.listAllProjects(store, *limit, remaining[0])
 		}
-		return a.listAllProjects(store, *limit, "")
-	}
-
-	var proj, issue string
-	if len(remaining) == 1 {
 		var err error
-		proj, issue, err = a.parseIssueFlag(remaining[0], *project)
+		items, err = store.ListAllCrossProject()
 		if err != nil {
 			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 			return 1
 		}
 	} else {
-		proj = *project
-		if proj == "" {
-			cwd, _ := os.Getwd()
-			proj, _ = ResolveProjectPath(a.Config, cwd)
+		var proj string
+		if len(remaining) == 1 {
+			var err error
+			proj, issue, err = a.parseIssueFlag(remaining[0], *project)
+			if err != nil {
+				fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+				return 1
+			}
+		} else {
+			proj = *project
+			if proj == "" {
+				cwd, _ := os.Getwd()
+				proj, _ = ResolveProjectPath(a.Config, cwd)
+			}
+		}
+		list, err := store.ListAll(proj)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		for _, it := range list {
+			items = append(items, IssueWithSessionsProject{Project: proj, IssueWithSessions: it})
 		}
 	}
 
-	items, err := store.ListAll(proj)
-	if err != nil {
-		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
-		return 1
-	}
 	if issue != "" {
 		items = filterIssue(items, issue)
 		if len(items) == 0 {
@@ -843,22 +858,34 @@ func (a *App) runList(_ context.Context, args []string) int {
 			return 1
 		}
 	}
-	if len(items) == 0 {
-		fmt.Fprintln(a.Stdout, "no issues found")
-		return 0
-	}
-
 	if *limit > 0 && len(items) > *limit {
 		items = items[:*limit]
 	}
 
-	a.printIssueList(items, "")
+	var agents map[string]AgentInfo
+	if *withAgents {
+		var err error
+		agents, err = a.loadAgents(ctx)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "WARNING: cannot list claude agents: %v\n", err)
+			agents = nil
+		}
+	}
+
+	if *asJSON {
+		return a.printListJSON(store, items, agents)
+	}
+	if len(items) == 0 {
+		fmt.Fprintln(a.Stdout, "no issues found")
+		return 0
+	}
+	a.printIssueList(store, items, *all, agents)
 	return 0
 }
 
-// filterIssue keeps only the entry for the given issue key.
-func filterIssue(items []IssueWithSessions, issue string) []IssueWithSessions {
-	var out []IssueWithSessions
+// filterIssue keeps only the entries for the given issue key.
+func filterIssue(items []IssueWithSessionsProject, issue string) []IssueWithSessionsProject {
+	var out []IssueWithSessionsProject
 	for _, it := range items {
 		if it.IssueNumber == issue {
 			out = append(out, it)
@@ -867,45 +894,86 @@ func filterIssue(items []IssueWithSessions, issue string) []IssueWithSessions {
 	return out
 }
 
-func (a *App) listAllProjects(store *MetadataStore, limit int, issue string) int {
-	items, err := store.ListAllCrossProject()
+// listIssueJSON is one issue in cci list --json.
+type listIssueJSON struct {
+	Project    string            `json:"project"`
+	Issue      string            `json:"issue"`
+	IssueTitle string            `json:"issue_title"`
+	Sessions   []listSessionJSON `json:"sessions"`
+}
+
+// listSessionJSON is one session in cci list --json.
+type listSessionJSON struct {
+	Alias     string         `json:"alias"`
+	SessionID string         `json:"session_id"`
+	Title     string         `json:"title"`
+	Summary   string         `json:"summary"`
+	CreatedAt string         `json:"created_at"`
+	UpdatedAt string         `json:"updated_at"`
+	Cwd       string         `json:"cwd"`
+	Git       *GitInfo       `json:"git"`
+	Parent    *ParentInfo    `json:"parent"`
+	Agent     *listAgentJSON `json:"agent,omitempty"`
+}
+
+// sessionMeta reads a listed session's full metadata. ListAll only carries
+// the fields it sorts and prints by, so title, cwd, git etc. come from here;
+// a session whose file cannot be read again falls back to the listed fields.
+func sessionMeta(store *MetadataStore, project, issue string, s SessionEntry) SessionMeta {
+	meta, err := store.ReadSessionMeta(project, issue, s.Alias)
 	if err != nil {
+		return SessionMeta{Title: s.Alias, SessionID: s.SessionID, CreatedAt: s.CreatedAt, Summary: s.Summary}
+	}
+	return meta
+}
+
+func (a *App) printListJSON(store *MetadataStore, items []IssueWithSessionsProject, agents map[string]AgentInfo) int {
+	out := make([]listIssueJSON, 0, len(items))
+	for _, it := range items {
+		ij := listIssueJSON{
+			Project:    it.Project,
+			Issue:      it.IssueNumber,
+			IssueTitle: it.Title,
+			Sessions:   make([]listSessionJSON, 0, len(it.Sessions)),
+		}
+		for _, s := range it.Sessions {
+			meta := sessionMeta(store, it.Project, it.IssueNumber, s)
+			sj := listSessionJSON{
+				Alias:     s.Alias,
+				SessionID: s.SessionID,
+				Title:     meta.Title,
+				Summary:   meta.Summary,
+				CreatedAt: meta.CreatedAt,
+				UpdatedAt: meta.UpdatedAt,
+				Cwd:       meta.Cwd,
+				Git:       meta.Git,
+				Parent:    meta.Parent,
+			}
+			if ag, ok := agents[s.SessionID]; ok {
+				sj.Agent = ag.toJSON()
+			}
+			ij.Sessions = append(ij.Sessions, sj)
+		}
+		out = append(out, ij)
+	}
+	enc := json.NewEncoder(a.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(out); err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
-	}
-	if issue != "" {
-		var filtered []IssueWithSessionsProject
-		for _, it := range items {
-			if it.IssueNumber == issue {
-				filtered = append(filtered, it)
-			}
-		}
-		if len(filtered) == 0 {
-			fmt.Fprintf(a.Stderr, "issue not found: %s\n", issue)
-			return 1
-		}
-		items = filtered
-	}
-	if len(items) == 0 {
-		fmt.Fprintln(a.Stdout, "no issues found")
-		return 0
-	}
-
-	if limit > 0 && len(items) > limit {
-		items = items[:limit]
-	}
-
-	for _, item := range items {
-		a.printIssueList([]IssueWithSessions{item.IssueWithSessions}, item.Project)
 	}
 	return 0
 }
 
-func (a *App) printIssueList(items []IssueWithSessions, project string) {
+// printIssueList prints issues and their sessions for humans. With
+// withProject each issue is prefixed by its project ("proj/issue"). A title
+// that differs from the alias (cci set --title) follows the alias after " — ";
+// a session with a running agent gets its "[kind state] cwd" at the end.
+func (a *App) printIssueList(store *MetadataStore, items []IssueWithSessionsProject, withProject bool, agents map[string]AgentInfo) {
 	for _, item := range items {
 		prefix := ""
-		if project != "" {
-			prefix = project + "/"
+		if withProject && item.Project != "" {
+			prefix = item.Project + "/"
 		}
 		if item.Title != "" {
 			fmt.Fprintf(a.Stdout, "%s%s  %s\n", prefix, item.IssueNumber, item.Title)
@@ -917,9 +985,17 @@ func (a *App) printIssueList(items []IssueWithSessions, project string) {
 			if len(shortID) >= 8 {
 				shortID = shortID[:8]
 			}
-			fmt.Fprintf(a.Stdout, "  %-8s  %s\n", shortID, s.Alias)
-			if line := firstLine(s.Summary); line != "" {
-				fmt.Fprintf(a.Stdout, "  %-8s  %s\n", "", line)
+			line := s.Alias
+			meta := sessionMeta(store, item.Project, item.IssueNumber, s)
+			if meta.Title != "" && meta.Title != s.Alias {
+				line += "  — " + meta.Title
+			}
+			if ag, ok := agents[s.SessionID]; ok {
+				line += "  " + agentLabel(ag)
+			}
+			fmt.Fprintf(a.Stdout, "  %-8s  %s\n", shortID, line)
+			if summary := firstLine(s.Summary); summary != "" {
+				fmt.Fprintf(a.Stdout, "  %-8s  %s\n", "", summary)
 			}
 		}
 	}

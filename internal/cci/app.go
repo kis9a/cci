@@ -33,6 +33,9 @@ type App struct {
 	// stdin could not be restored; the cancel it returns is a failure, not a
 	// choice the user made.
 	promptUnavailable bool
+	// agentsFunc returns the output of "claude agents --json" (cci list
+	// --agents); nil runs claude. Overridden in tests.
+	agentsFunc func(ctx context.Context) ([]byte, error)
 }
 
 // stdin returns the interactive input to use.
@@ -175,7 +178,9 @@ Commands:
   reply <alias|UUID> [--all] [--json]    Print the session's last assistant reply
   log <UUID>                             Show JSONL file path for a session
   config                                 Show current configuration
-  list [<issue>] [--all]                 List issues and sessions (one issue with <issue>)
+  list [<issue>] [--all] [--json] [--agents]
+                                         List issues and sessions (one issue with <issue>;
+                                         --json for machine output, --agents adds running agents)
   index rebuild                          Rebuild session index
 
 Global Options:
@@ -193,7 +198,9 @@ Command Options:
   --sanitize-parent       Clear unresolved parentUuid references
   --rebuild-index         Rebuild index before locating session
   --all                   List across all projects (list); every reply (reply)
-  --json                  Print as JSON (reply)
+  --limit <n>             Max number of issues to list (list; default 30)
+  --json                  Print as JSON (list, reply)
+  --agents                Show the running claude agent of each session (list)
   --replace               Overwrite existing session on conflict
   --keep-both             Auto-suffix on conflict
   --cancel                Abort on conflict`)
