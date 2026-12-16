@@ -195,6 +195,8 @@ Command Options:
   --project <name>        Specify project name
   --title <text>          Set the session title (set)
   --summary <text>        Set the session summary ("-" reads stdin; new/import/cp/set)
+                          first line should be "[working|review|blocked|done|merged] <note>"
+                          (warns on stderr otherwise)
   --cwd <path>            Record cwd and git info from <path> (import)
   --append                Append to the existing summary instead of replacing (set)
   --sanitize-parent       Clear unresolved parentUuid references

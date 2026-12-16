@@ -105,6 +105,24 @@ hint: pass the text directly with --summary "$(cat file)", or set it afterwards 
 	return strings.TrimRight(string(data), "\n"), nil
 }
 
+// summaryStatusFormat describes the expected first line of a summary.
+const summaryStatusFormat = "[working|review|blocked|done|merged] <note>"
+
+// warnSummaryFormat warns on stderr when a non-empty summary does not start
+// with a "[status]" line, the convention that keeps "cci list" scannable.
+// It is advisory only: the summary is stored either way.
+func (a *App) warnSummaryFormat(summary string) {
+	if summary == "" {
+		return
+	}
+	first, _, _ := strings.Cut(summary, "\n")
+	first = strings.TrimSpace(first)
+	if strings.HasPrefix(first, "[") && strings.Contains(first, "]") {
+		return
+	}
+	fmt.Fprintf(a.Stderr, "warning: the first line of the summary is not in the form %q\n", summaryStatusFormat)
+}
+
 // restoreStdin reopens the controlling terminal as stdin after "--summary -"
 // consumed the original one. Callers that only *might* need stdin back (the
 // conflict prompt) call this lazily, so a non-interactive run that never
@@ -346,6 +364,7 @@ func (a *App) runCreate(ctx context.Context, args []string) int {
 
 	fmt.Fprintf(a.Stdout, "created: %s/%s/%s\n", project, issueNumber, alias)
 	fmt.Fprintf(a.Stdout, "session_id: %s\n", sessionID)
+	a.warnSummaryFormat(summaryText)
 
 	// Launch claude with the new session ID so the JSONL file gets created.
 	// Use git root as working directory so Claude saves JSONL in the correct project dir.
@@ -510,6 +529,7 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 
 	fmt.Fprintf(a.Stdout, "imported: %s/%s/%s\n", proj, issue, loc.Alias)
 	fmt.Fprintf(a.Stdout, "session_id: %s\n", loc.Meta.SessionID)
+	a.warnSummaryFormat(summaryText)
 	return 0
 }
 
@@ -673,6 +693,11 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 		result.Stats.TotalLines, result.Stats.UUIDsRemapped,
 		result.Stats.ParentsRemapped, result.Stats.UnresolvedParent)
 	fmt.Fprintf(a.Stdout, "\nResume with:\n  claude --resume %s\n", result.NewSessionID)
+	// Only a summary given here is checked; an inherited one was already
+	// checked (or predates the check) when the base session got it.
+	if summaryOverride != nil {
+		a.warnSummaryFormat(*summaryOverride)
+	}
 	return 0
 }
 
@@ -775,6 +800,10 @@ func (a *App) runSet(_ context.Context, args []string) int {
 	fmt.Fprintf(a.Stdout, "Title:      %s\n", meta.Title)
 	if meta.Summary != "" {
 		fmt.Fprintf(a.Stdout, "Summary:    %s\n", indentBlock(meta.Summary))
+	}
+	if upd.Summary != nil {
+		// Checked after the update so --append judges the combined text.
+		a.warnSummaryFormat(meta.Summary)
 	}
 	return 0
 }

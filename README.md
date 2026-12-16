@@ -215,6 +215,20 @@ cci duplicate review-a review-b --issue 1234 --summary "Fork: try the fake clock
 
 `duplicate` inherits the base session's summary when `--summary` is omitted.
 
+By convention the first line of a summary is a status tag and a short note,
+`[working|review|blocked|done|merged] <note>`, so `cci list` shows each
+session's state at a glance:
+
+```bash
+cci set review-a --issue 1234 --summary "[review] fix is up, waiting on CI"
+```
+
+When a non-empty summary given to `set`, `new`, `import`, or `duplicate` does
+not start with such a line (it must begin with `[` and contain `]`), cci prints
+a warning on stderr but still stores the summary and exits 0. With `--append`
+the first line of the combined summary is checked. An inherited summary
+(`duplicate` without `--summary`) and `--summary ""` are not checked.
+
 Note that `--summary -` reads stdin to EOF. `new` hands stdin to `claude`, so it
 reopens `/dev/tty` afterwards and fails with a hint when there is no terminal.
 `duplicate` only needs stdin back if it reaches the interactive conflict prompt,
