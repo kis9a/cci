@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -388,7 +389,10 @@ func (a *App) promptConflictPolicy(alias string) string {
 // importSession imports an unmanaged claude session into CCI.
 // It locates the JSONL file by session ID, extracts the full session ID,
 // and creates CCI metadata.
-func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issueNumber, alias, summary string) (*SessionLocation, error) {
+//
+// cwd is the directory recorded as the session's working directory and used
+// for git detection; empty means the directory cci runs in.
+func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issueNumber, alias, summary, cwd string) (*SessionLocation, error) {
 	locator := a.locator()
 
 	// Try to find the full session ID from JSONL files
@@ -419,7 +423,9 @@ func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issue
 	}
 
 	// Detect git info
-	cwd, _ := os.Getwd()
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
 	git := DetectGitInfoContext(ctx, cwd)
 
 	meta := SessionMeta{
@@ -445,20 +451,21 @@ func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issue
 	}, nil
 }
 
-// runImport handles: cci import <session_id> --issue <issue> [alias]
+// runImport handles: cci import <session_id> --issue <issue> [alias] [--cwd <path>]
 func (a *App) runImport(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	issueNum := fs.String("issue", "", "issue number or key (required)")
 	project := fs.String("project", "", "project name")
 	summary := fs.String("summary", "", "session summary (\"-\" reads from stdin)")
+	cwdFlag := fs.String("cwd", "", "directory to record as the session's cwd and read git info from (default: current directory)")
 	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 
 	remaining := fs.Args()
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <issue> [alias] [--summary <text>]")
+		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <issue> [alias] [--summary <text>] [--cwd <path>]")
 		return 1
 	}
 	if *issueNum == "" {
@@ -472,10 +479,21 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 		alias = remaining[1]
 	}
 
+	// The project is still inferred from where cci runs (or --project):
+	// --cwd only changes what is recorded about the session itself.
 	proj, issue, err := a.parseIssueFlag(*issueNum, *project)
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
+	}
+
+	var sessionCwd string
+	if isFlagSet(fs, "cwd") {
+		sessionCwd, err = resolveDirFlag(*cwdFlag)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: --cwd: %v\n", err)
+			return 1
+		}
 	}
 
 	summaryText, err := a.resolveSummary(*summary, false)
@@ -484,7 +502,7 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	loc, err := a.importSession(ctx, sessionIDPrefix, proj, issue, alias, summaryText)
+	loc, err := a.importSession(ctx, sessionIDPrefix, proj, issue, alias, summaryText, sessionCwd)
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
@@ -493,6 +511,29 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 	fmt.Fprintf(a.Stdout, "imported: %s/%s/%s\n", proj, issue, loc.Alias)
 	fmt.Fprintf(a.Stdout, "session_id: %s\n", loc.Meta.SessionID)
 	return 0
+}
+
+// resolveDirFlag turns a directory flag value into an absolute path and
+// checks that it names an existing directory.
+func resolveDirFlag(v string) (string, error) {
+	if v == "" {
+		return "", fmt.Errorf("path is empty")
+	}
+	abs, err := filepath.Abs(v)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("directory does not exist: %s", abs)
+		}
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("not a directory: %s", abs)
+	}
+	return abs, nil
 }
 
 // runDuplicate handles: cci duplicate <base_alias> [<new_alias>]
@@ -554,7 +595,7 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 		}
 		*issueNum = parsedIssue
 		fmt.Fprintf(a.Stderr, "session not in cci, auto-importing...\n")
-		imported, importErr := a.importSession(ctx, remaining[0], proj, *issueNum, "", "")
+		imported, importErr := a.importSession(ctx, remaining[0], proj, *issueNum, "", "", "")
 		if importErr != nil {
 			fmt.Fprintf(a.Stderr, "ERROR: auto-import failed: %v\n", importErr)
 			return 1

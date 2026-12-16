@@ -43,6 +43,34 @@ Creates an issue directory and session metadata.
 When `<issue>` is a number, the issue title is fetched with `gh`.
 If the alias already exists, prompts for `[c]ancel / [r]eplace / [k]eep both`.
 
+### import
+
+```bash
+cci import <session_id> --issue <issue> [alias] [--summary <text>] [--cwd <path>]
+```
+
+Registers an existing `claude` session (found by full ID or 8+ character prefix)
+under an issue. `alias` defaults to the first 8 characters of the session ID.
+
+| Option | Description |
+|--------|-------------|
+| `--issue <issue>` | **Required.** Issue number or key |
+| `--project <name>` | Project name (inferred from cwd if omitted) |
+| `--summary <text>` | Session summary (`-` reads stdin) |
+| `--cwd <path>` | Record `<path>` as the session's `cwd` and read git info from it |
+
+By default the session's `cwd` and `git` metadata come from the directory
+`cci import` runs in. With `--cwd`, they come from `<path>` instead, so a
+session that ran in another worktree can be imported from the main checkout:
+
+```bash
+cci import a1b2c3d4 --issue 1234 review-a --cwd ../wt/review-a
+```
+
+The project is still inferred from where `cci` runs (or `--project`); only the
+recorded `cwd` / `git` change. A relative `<path>` is made absolute, and a path
+that is not an existing directory is an error.
+
 ### duplicate
 
 ```bash

@@ -169,6 +169,7 @@ Usage:
 Commands:
   new <issue> <alias>                    Create session metadata and launch claude
   import <session_id> --issue <issue>    Import an existing claude session into cci
+                                         (--cwd <path> records cwd/git from <path>)
   cp <base_alias|UUID> [<new>]           Duplicate a session (alias: dup)
   mv <old_alias|UUID> <new_alias>        Rename a session
   set <alias|UUID> [--title|--summary]   Update a session's title and/or summary
@@ -194,6 +195,7 @@ Command Options:
   --project <name>        Specify project name
   --title <text>          Set the session title (set)
   --summary <text>        Set the session summary ("-" reads stdin; new/import/cp/set)
+  --cwd <path>            Record cwd and git info from <path> (import)
   --append                Append to the existing summary instead of replacing (set)
   --sanitize-parent       Clear unresolved parentUuid references
   --rebuild-index         Rebuild index before locating session
