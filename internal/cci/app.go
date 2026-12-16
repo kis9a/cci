@@ -173,7 +173,7 @@ Commands:
   cp <base_alias|UUID> [<new>]           Duplicate a session (alias: dup)
   mv <old_alias|UUID> <new_alias>        Rename a session
   set <alias|UUID> [--title|--summary]   Update a session's title and/or summary
-  rm <alias|UUID>                        Remove a session
+  rm <alias|UUID> | --issue <issue>      Remove sessions (and the issue once it is empty)
   resume <UUID>                          Resume a claude session
   show <alias|UUID>                      Show session metadata
   reply <alias|UUID> [--all] [--json]    Print the session's last assistant reply

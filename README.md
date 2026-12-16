@@ -244,6 +244,22 @@ that issue, so a target that is not found there is reported instead of silently
 resolving to a session in another issue or project; omit `--issue` to search
 every project.
 
+### rm
+
+```bash
+cci rm <alias|UUID>... [--issue <issue>]
+cci rm --issue <issue>
+```
+
+Removes session metadata (the JSONL log is left alone). When the last session
+of an issue is removed, the issue folder (now holding only `.metadata.json`) is
+removed as well and `removed issue: <issue>` is printed; a folder holding any
+other file is kept.
+
+`cci rm --issue <issue>` removes every session of the issue and then the issue
+folder. It also succeeds on an issue folder with no sessions left; it is an
+error only when the issue folder does not exist.
+
 ### index rebuild
 
 ```bash

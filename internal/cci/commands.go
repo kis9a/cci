@@ -1095,8 +1095,16 @@ func (a *App) runRm(_ context.Context, args []string) int {
 			return 1
 		}
 		if len(sessions) == 0 {
-			fmt.Fprintf(a.Stderr, "no sessions found for issue %s\n", issue)
-			return 1
+			// An issue folder with no sessions left (e.g. only .metadata.json)
+			// is still something to remove; only a missing one is an error.
+			if _, err := os.Stat(a.store().IssueDir(proj, issue)); err != nil {
+				if os.IsNotExist(err) {
+					fmt.Fprintf(a.Stderr, "no sessions found for issue %s\n", issue)
+				} else {
+					fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+				}
+				return 1
+			}
 		}
 		exitCode := 0
 		for _, sess := range sessions {
@@ -1138,6 +1146,16 @@ func (a *App) runRm(_ context.Context, args []string) int {
 			continue
 		}
 		fmt.Fprintf(a.Stdout, "removed: %s\n", alias)
+
+		removed, err := a.store().RemoveIssueDirIfEmpty(proj, issue)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: removing issue dir: %v\n", err)
+			exitCode = 1
+			continue
+		}
+		if removed {
+			fmt.Fprintf(a.Stdout, "removed issue: %s\n", issue)
+		}
 	}
 	return exitCode
 }
