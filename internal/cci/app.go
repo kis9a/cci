@@ -113,7 +113,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 
 	if len(args) < 1 {
 		fmt.Fprintln(a.Stderr, "usage: cci <command> [args...]")
-		fmt.Fprintln(a.Stderr, "commands: new, duplicate, import, mv, set, rm, show, resume, log, config, list, index")
+		fmt.Fprintln(a.Stderr, "commands: new, duplicate, import, mv, set, rm, show, reply, resume, log, config, list, index")
 		return 1
 	}
 
@@ -130,6 +130,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.runSet(ctx, args[1:])
 	case "show":
 		return a.runShow(ctx, args[1:])
+	case "reply":
+		return a.runReply(ctx, args[1:])
 	case "resume":
 		return a.runResume(ctx, a.stripGlobalFlags(args[1:]))
 	case "log":
@@ -170,6 +172,7 @@ Commands:
   rm <alias|UUID>                        Remove a session
   resume <UUID>                          Resume a claude session
   show <alias|UUID>                      Show session metadata
+  reply <alias|UUID> [--all] [--json]    Print the session's last assistant reply
   log <UUID>                             Show JSONL file path for a session
   config                                 Show current configuration
   list [<issue>] [--all]                 List issues and sessions (one issue with <issue>)
@@ -189,7 +192,8 @@ Command Options:
   --append                Append to the existing summary instead of replacing (set)
   --sanitize-parent       Clear unresolved parentUuid references
   --rebuild-index         Rebuild index before locating session
-  --all                   List across all projects
+  --all                   List across all projects (list); every reply (reply)
+  --json                  Print as JSON (reply)
   --replace               Overwrite existing session on conflict
   --keep-both             Auto-suffix on conflict
   --cancel                Abort on conflict`)
