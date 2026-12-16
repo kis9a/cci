@@ -81,6 +81,32 @@ cci show <alias> --issue <issue>
 
 Displays session metadata details.
 
+### reply
+
+```bash
+cci reply <alias|UUID> [--issue <issue>] [--all] [--json]
+```
+
+Prints the last assistant text reply of a session, read from its JSONL log, so
+the final answer of a Claude Code worker run in the background can be collected
+without opening the log. Only the `text` blocks of assistant messages count;
+messages that hold only tool calls or thinking are ignored.
+
+| Option | Description |
+|--------|-------------|
+| `--issue <issue>` | Issue number or key (not needed when the target is a UUID) |
+| `--all` | Print every assistant reply in order, each under a `----- [n/N] -----` separator |
+| `--json` | Print `{"session_id": ..., "alias": ..., "text": ...}` (with `--all`, also `"texts": [...]`) |
+
+```bash
+cci reply worker-a --issue 1234
+cci reply a1b2c3d4 --json | jq -r .text
+```
+
+Lines that are not valid JSON, and lines longer than `maxLineSizeBytes` (config, default 10MB), are
+skipped. When the log holds no assistant text yet (for example the session is
+still starting), a hint is printed to stderr and the exit code is 1.
+
 ### mv
 
 ```bash
