@@ -43,6 +43,34 @@ Creates an issue directory and session metadata.
 When `<issue>` is a number, the issue title is fetched with `gh`.
 If the alias already exists, prompts for `[c]ancel / [r]eplace / [k]eep both`.
 
+### import
+
+```bash
+cci import <session_id> --issue <issue> [alias] [--summary <text>] [--cwd <path>]
+```
+
+Registers an existing `claude` session (found by full ID or 8+ character prefix)
+under an issue. `alias` defaults to the first 8 characters of the session ID.
+
+| Option | Description |
+|--------|-------------|
+| `--issue <issue>` | **Required.** Issue number or key |
+| `--project <name>` | Project name (inferred from cwd if omitted) |
+| `--summary <text>` | Session summary (`-` reads stdin) |
+| `--cwd <path>` | Record `<path>` as the session's `cwd` and read git info from it |
+
+By default the session's `cwd` and `git` metadata come from the directory
+`cci import` runs in. With `--cwd`, they come from `<path>` instead, so a
+session that ran in another worktree can be imported from the main checkout:
+
+```bash
+cci import a1b2c3d4 --issue 1234 review-a --cwd ../wt/review-a
+```
+
+The project is still inferred from where `cci` runs (or `--project`); only the
+recorded `cwd` / `git` change. A relative `<path>` is made absolute, and a path
+that is not an existing directory is an error.
+
 ### duplicate
 
 ```bash
@@ -187,6 +215,20 @@ cci duplicate review-a review-b --issue 1234 --summary "Fork: try the fake clock
 
 `duplicate` inherits the base session's summary when `--summary` is omitted.
 
+By convention the first line of a summary is a status tag and a short note,
+`[working|review|blocked|done|merged] <note>`, so `cci list` shows each
+session's state at a glance:
+
+```bash
+cci set review-a --issue 1234 --summary "[review] fix is up, waiting on CI"
+```
+
+When a non-empty summary given to `set`, `new`, `import`, or `duplicate` does
+not start with such a line (it must begin with `[` and contain `]`), cci prints
+a warning on stderr but still stores the summary and exits 0. With `--append`
+the first line of the combined summary is checked. An inherited summary
+(`duplicate` without `--summary`) and `--summary ""` are not checked.
+
 Note that `--summary -` reads stdin to EOF. `new` hands stdin to `claude`, so it
 reopens `/dev/tty` afterwards and fails with a hint when there is no terminal.
 `duplicate` only needs stdin back if it reaches the interactive conflict prompt,
@@ -201,6 +243,22 @@ session of that name exists. An explicit `--issue` also scopes UUID lookup to
 that issue, so a target that is not found there is reported instead of silently
 resolving to a session in another issue or project; omit `--issue` to search
 every project.
+
+### rm
+
+```bash
+cci rm <alias|UUID>... [--issue <issue>]
+cci rm --issue <issue>
+```
+
+Removes session metadata (the JSONL log is left alone). When the last session
+of an issue is removed, the issue folder (now holding only `.metadata.json`) is
+removed as well and `removed issue: <issue>` is printed; a folder holding any
+other file is kept.
+
+`cci rm --issue <issue>` removes every session of the issue and then the issue
+folder. It also succeeds on an issue folder with no sessions left; it is an
+error only when the issue folder does not exist.
 
 ### index rebuild
 

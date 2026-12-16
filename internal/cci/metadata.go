@@ -117,6 +117,30 @@ func (s *MetadataStore) DeleteSession(project, issueNumber, alias string) error 
 	return nil
 }
 
+// RemoveIssueDirIfEmpty removes an issue directory once no session is left in
+// it, i.e. it holds nothing but .metadata.json. Any other entry (including a
+// session file that fails to parse) keeps the directory. It reports whether
+// the directory was removed.
+func (s *MetadataStore) RemoveIssueDirIfEmpty(project, issueNumber string) (bool, error) {
+	dir := s.IssueDir(project, issueNumber)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, e := range entries {
+		if e.Name() != ".metadata.json" {
+			return false, nil
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ErrSessionExists is returned when an operation would overwrite a session.
 var ErrSessionExists = errors.New("session already exists")
 

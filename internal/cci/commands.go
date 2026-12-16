@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -102,6 +103,24 @@ hint: pass the text directly with --summary "$(cat file)", or set it afterwards 
 		}
 	}
 	return strings.TrimRight(string(data), "\n"), nil
+}
+
+// summaryStatusFormat describes the expected first line of a summary.
+const summaryStatusFormat = "[working|review|blocked|done|merged] <note>"
+
+// warnSummaryFormat warns on stderr when a non-empty summary does not start
+// with a "[status]" line, the convention that keeps "cci list" scannable.
+// It is advisory only: the summary is stored either way.
+func (a *App) warnSummaryFormat(summary string) {
+	if summary == "" {
+		return
+	}
+	first, _, _ := strings.Cut(summary, "\n")
+	first = strings.TrimSpace(first)
+	if strings.HasPrefix(first, "[") && strings.Contains(first, "]") {
+		return
+	}
+	fmt.Fprintf(a.Stderr, "warning: the first line of the summary is not in the form %q\n", summaryStatusFormat)
 }
 
 // restoreStdin reopens the controlling terminal as stdin after "--summary -"
@@ -345,6 +364,7 @@ func (a *App) runCreate(ctx context.Context, args []string) int {
 
 	fmt.Fprintf(a.Stdout, "created: %s/%s/%s\n", project, issueNumber, alias)
 	fmt.Fprintf(a.Stdout, "session_id: %s\n", sessionID)
+	a.warnSummaryFormat(summaryText)
 
 	// Launch claude with the new session ID so the JSONL file gets created.
 	// Use git root as working directory so Claude saves JSONL in the correct project dir.
@@ -388,7 +408,10 @@ func (a *App) promptConflictPolicy(alias string) string {
 // importSession imports an unmanaged claude session into CCI.
 // It locates the JSONL file by session ID, extracts the full session ID,
 // and creates CCI metadata.
-func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issueNumber, alias, summary string) (*SessionLocation, error) {
+//
+// cwd is the directory recorded as the session's working directory and used
+// for git detection; empty means the directory cci runs in.
+func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issueNumber, alias, summary, cwd string) (*SessionLocation, error) {
 	locator := a.locator()
 
 	// Try to find the full session ID from JSONL files
@@ -419,7 +442,9 @@ func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issue
 	}
 
 	// Detect git info
-	cwd, _ := os.Getwd()
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
 	git := DetectGitInfoContext(ctx, cwd)
 
 	meta := SessionMeta{
@@ -445,20 +470,21 @@ func (a *App) importSession(ctx context.Context, sessionIDPrefix, project, issue
 	}, nil
 }
 
-// runImport handles: cci import <session_id> --issue <issue> [alias]
+// runImport handles: cci import <session_id> --issue <issue> [alias] [--cwd <path>]
 func (a *App) runImport(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	issueNum := fs.String("issue", "", "issue number or key (required)")
 	project := fs.String("project", "", "project name")
 	summary := fs.String("summary", "", "session summary (\"-\" reads from stdin)")
+	cwdFlag := fs.String("cwd", "", "directory to record as the session's cwd and read git info from (default: current directory)")
 	if err := a.parseFlags(fs, args); err != nil {
 		return 1
 	}
 
 	remaining := fs.Args()
 	if len(remaining) < 1 {
-		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <issue> [alias] [--summary <text>]")
+		fmt.Fprintln(a.Stderr, "usage: cci import <session_id> --issue <issue> [alias] [--summary <text>] [--cwd <path>]")
 		return 1
 	}
 	if *issueNum == "" {
@@ -472,10 +498,21 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 		alias = remaining[1]
 	}
 
+	// The project is still inferred from where cci runs (or --project):
+	// --cwd only changes what is recorded about the session itself.
 	proj, issue, err := a.parseIssueFlag(*issueNum, *project)
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
+	}
+
+	var sessionCwd string
+	if isFlagSet(fs, "cwd") {
+		sessionCwd, err = resolveDirFlag(*cwdFlag)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: --cwd: %v\n", err)
+			return 1
+		}
 	}
 
 	summaryText, err := a.resolveSummary(*summary, false)
@@ -484,7 +521,7 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	loc, err := a.importSession(ctx, sessionIDPrefix, proj, issue, alias, summaryText)
+	loc, err := a.importSession(ctx, sessionIDPrefix, proj, issue, alias, summaryText, sessionCwd)
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
 		return 1
@@ -492,7 +529,31 @@ func (a *App) runImport(ctx context.Context, args []string) int {
 
 	fmt.Fprintf(a.Stdout, "imported: %s/%s/%s\n", proj, issue, loc.Alias)
 	fmt.Fprintf(a.Stdout, "session_id: %s\n", loc.Meta.SessionID)
+	a.warnSummaryFormat(summaryText)
 	return 0
+}
+
+// resolveDirFlag turns a directory flag value into an absolute path and
+// checks that it names an existing directory.
+func resolveDirFlag(v string) (string, error) {
+	if v == "" {
+		return "", fmt.Errorf("path is empty")
+	}
+	abs, err := filepath.Abs(v)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("directory does not exist: %s", abs)
+		}
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("not a directory: %s", abs)
+	}
+	return abs, nil
 }
 
 // runDuplicate handles: cci duplicate <base_alias> [<new_alias>]
@@ -554,7 +615,7 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 		}
 		*issueNum = parsedIssue
 		fmt.Fprintf(a.Stderr, "session not in cci, auto-importing...\n")
-		imported, importErr := a.importSession(ctx, remaining[0], proj, *issueNum, "", "")
+		imported, importErr := a.importSession(ctx, remaining[0], proj, *issueNum, "", "", "")
 		if importErr != nil {
 			fmt.Fprintf(a.Stderr, "ERROR: auto-import failed: %v\n", importErr)
 			return 1
@@ -632,6 +693,11 @@ func (a *App) runDuplicate(ctx context.Context, args []string) int {
 		result.Stats.TotalLines, result.Stats.UUIDsRemapped,
 		result.Stats.ParentsRemapped, result.Stats.UnresolvedParent)
 	fmt.Fprintf(a.Stdout, "\nResume with:\n  claude --resume %s\n", result.NewSessionID)
+	// Only a summary given here is checked; an inherited one was already
+	// checked (or predates the check) when the base session got it.
+	if summaryOverride != nil {
+		a.warnSummaryFormat(*summaryOverride)
+	}
 	return 0
 }
 
@@ -734,6 +800,10 @@ func (a *App) runSet(_ context.Context, args []string) int {
 	fmt.Fprintf(a.Stdout, "Title:      %s\n", meta.Title)
 	if meta.Summary != "" {
 		fmt.Fprintf(a.Stdout, "Summary:    %s\n", indentBlock(meta.Summary))
+	}
+	if upd.Summary != nil {
+		// Checked after the update so --append judges the combined text.
+		a.warnSummaryFormat(meta.Summary)
 	}
 	return 0
 }
@@ -1025,8 +1095,16 @@ func (a *App) runRm(_ context.Context, args []string) int {
 			return 1
 		}
 		if len(sessions) == 0 {
-			fmt.Fprintf(a.Stderr, "no sessions found for issue %s\n", issue)
-			return 1
+			// An issue folder with no sessions left (e.g. only .metadata.json)
+			// is still something to remove; only a missing one is an error.
+			if _, err := os.Stat(a.store().IssueDir(proj, issue)); err != nil {
+				if os.IsNotExist(err) {
+					fmt.Fprintf(a.Stderr, "no sessions found for issue %s\n", issue)
+				} else {
+					fmt.Fprintf(a.Stderr, "ERROR: %v\n", err)
+				}
+				return 1
+			}
 		}
 		exitCode := 0
 		for _, sess := range sessions {
@@ -1068,6 +1146,16 @@ func (a *App) runRm(_ context.Context, args []string) int {
 			continue
 		}
 		fmt.Fprintf(a.Stdout, "removed: %s\n", alias)
+
+		removed, err := a.store().RemoveIssueDirIfEmpty(proj, issue)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "ERROR: removing issue dir: %v\n", err)
+			exitCode = 1
+			continue
+		}
+		if removed {
+			fmt.Fprintf(a.Stdout, "removed issue: %s\n", issue)
+		}
 	}
 	return exitCode
 }
