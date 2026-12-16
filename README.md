@@ -69,9 +69,41 @@ If `new_alias` is omitted, `<base>__dup-YYYYMMDD-HHMMSS` is generated automatica
 
 ```bash
 cci list                          # List issues
-cci list <issue>           # List sessions for an issue
+cci list <issue>                  # List sessions for an issue
 cci list --project <name>         # Specify project
+cci list --all                    # List across all projects
+cci list --limit 10               # Show at most 10 issues (default 30)
+cci list --json                   # Same selection as JSON
+cci list --agents                 # Show the running claude agent of each session
 ```
+
+A session whose title differs from its alias (set with `cci set --title`)
+shows it after the alias:
+
+```
+42  Issue title
+  9c0d1e2f  worker-ui  — UI rework  [bg working] /path/to/worktree
+            first line of the summary
+```
+
+`--json` honours `<issue>`, `--all`, `--project` and `--limit`, and prints
+`[]` (exit 0) when there is nothing to list; an unknown `<issue>` is still an
+error:
+
+```json
+[{"project": "", "issue": "42", "issue_title": "Issue title",
+  "sessions": [{"alias": "worker-ui", "session_id": "...", "title": "UI rework",
+    "summary": "...", "created_at": "...", "updated_at": "...", "cwd": "...",
+    "git": {"root": "...", "branch": "...", "commit": "..."},
+    "parent": {"session_alias": "...", "session_id": "...", "forked_at": "..."}}]}]
+```
+
+`--agents` runs `claude agents --json` and matches its entries to sessions by
+session ID, appending `[kind state status] cwd` (`bg` = background) to each
+running session; with `--json` such sessions get an
+`"agent": {"name", "kind", "state", "status", "cwd"}` object. If `claude` is
+missing or fails, a warning goes to stderr and the list is printed without
+agents.
 
 ### show
 
